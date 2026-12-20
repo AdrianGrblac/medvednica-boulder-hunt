@@ -1924,7 +1924,8 @@ export default function App() {
   const [spots, setSpots] = useState<Spot[]>([]);
   const [selectedSpot, setSelectedSpot] = useState<Spot | null>(null);
   const [enabledStatuses, setEnabledStatuses] = useState<Set<SpotStatus>>(() => new Set(Object.keys(STATUS_META) as SpotStatus[]));
-  const [authorFilter, setAuthorFilter] = useState('');
+  const [selectedAuthors, setSelectedAuthors] = useState<Set<string>>(() => new Set());
+  const [selectedLidarRatings, setSelectedLidarRatings] = useState<Set<string>>(() => new Set());
   const [baseMap, setBaseMap] = useState<BaseMap>('topo');
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState('');
@@ -2032,16 +2033,40 @@ export default function App() {
   );
   const visibleSpots = useMemo(() => spots.filter((spot) => {
     if (!enabledStatuses.has(spot.status)) return false;
-    if (authorFilter === '__admins__') return spot.author_is_admin === true;
-    if (authorFilter && spot.author_name !== authorFilter) return false;
+    const authorMatches = selectedAuthors.size === 0
+      || (selectedAuthors.has('__admins__') && spot.author_is_admin === true)
+      || (spot.author_name !== null && selectedAuthors.has(spot.author_name));
+    if (!authorMatches) return false;
+    const ratingMatches = selectedLidarRatings.size === 0
+      || (selectedLidarRatings.has('unrated') && spot.lidar_rating === null)
+      || selectedLidarRatings.has(String(spot.lidar_rating));
+    if (!ratingMatches) return false;
     return true;
-  }), [spots, enabledStatuses, authorFilter]);
+  }), [spots, enabledStatuses, selectedAuthors, selectedLidarRatings]);
 
   function toggleStatus(status: SpotStatus) {
     setEnabledStatuses((current) => {
       const next = new Set(current);
       if (next.has(status)) next.delete(status);
       else next.add(status);
+      return next;
+    });
+  }
+
+  function toggleAuthorFilter(author: string) {
+    setSelectedAuthors((current) => {
+      const next = new Set(current);
+      if (next.has(author)) next.delete(author);
+      else next.add(author);
+      return next;
+    });
+  }
+
+  function toggleLidarRatingFilter(rating: string) {
+    setSelectedLidarRatings((current) => {
+      const next = new Set(current);
+      if (next.has(rating)) next.delete(rating);
+      else next.add(rating);
       return next;
     });
   }
@@ -2174,6 +2199,9 @@ export default function App() {
                     <span className="map-tooltip-status" style={{ color: status.color }}>{status.label}</span>
                     {verification && <span className={`map-tooltip-verification ${spot.is_verified ? 'verified' : 'unverified'}`}>{verification}</span>}
                     <span>{spot.name}</span>
+                    <span className="map-tooltip-rating">
+                      LiDAR: {spot.lidar_rating !== null ? `${spot.lidar_rating} / 5` : 'Nije ocijenjeno'}
+                    </span>
                     <span className="map-tooltip-count">{spot.visit_count} posjeta · {spot.photo_count} slika · {spot.comment_count} komentara</span>
                   </Tooltip>
                 </CircleMarker>
@@ -2210,13 +2238,42 @@ export default function App() {
                   }} />
                   <span>DGU listovi (1:2000)</span>
                 </label>
-                <label className="author-filter"><span>Tragač</span>
-                  <select value={authorFilter} onChange={(event) => setAuthorFilter(event.target.value)}>
-                    <option value="">Svi</option>
-                    <option value="__admins__">Samo Lovci</option>
-                    {authors.map((author) => <option value={author} key={author}>{author}</option>)}
-                  </select>
-                </label>
+                <details className="multi-filter">
+                  <summary>Tragači <span>{selectedAuthors.size ? `${selectedAuthors.size} od ${authors.length + 1}` : 'Svi'}</span></summary>
+                  <div className="multi-filter-options">
+                    <label className="filter-option">
+                      <input type="checkbox" checked={selectedAuthors.has('__admins__')} onChange={() => toggleAuthorFilter('__admins__')} />
+                      <span className="filter-indicator" style={{ '--status-color': '#547a5d' } as CSSProperties} />
+                      <span>Samo Lovci</span>
+                    </label>
+                    {authors.map((author) => (
+                      <label className="filter-option" key={author}>
+                        <input type="checkbox" checked={selectedAuthors.has(author)} onChange={() => toggleAuthorFilter(author)} />
+                        <span className="filter-indicator" style={{ '--status-color': '#547a5d' } as CSSProperties} />
+                        <span>{author}</span>
+                      </label>
+                    ))}
+                  </div>
+                  {selectedAuthors.size > 0 && <button type="button" className="multi-filter-clear" onClick={() => setSelectedAuthors(new Set())}>Prikaži sve</button>}
+                </details>
+                <details className="multi-filter">
+                  <summary>LiDAR ocjena <span>{selectedLidarRatings.size ? `${selectedLidarRatings.size} od 6` : 'Sve'}</span></summary>
+                  <div className="multi-filter-options">
+                    <label className="filter-option">
+                      <input type="checkbox" checked={selectedLidarRatings.has('unrated')} onChange={() => toggleLidarRatingFilter('unrated')} />
+                      <span className="filter-indicator" style={{ '--status-color': '#547a5d' } as CSSProperties} />
+                      <span>Nije ocijenjeno</span>
+                    </label>
+                    {[1, 2, 3, 4, 5].map((rating) => (
+                      <label className="filter-option" key={rating}>
+                        <input type="checkbox" checked={selectedLidarRatings.has(String(rating))} onChange={() => toggleLidarRatingFilter(String(rating))} />
+                        <span className="filter-indicator" style={{ '--status-color': '#547a5d' } as CSSProperties} />
+                        <span>{rating} / 5</span>
+                      </label>
+                    ))}
+                  </div>
+                  {selectedLidarRatings.size > 0 && <button type="button" className="multi-filter-clear" onClick={() => setSelectedLidarRatings(new Set())}>Sve ocjene</button>}
+                </details>
               </div>
             </details>
             {sessionUser && <button className="add-spot-button" onClick={() => { setAddingSpot(true); setSelectedSpot(null); }}>+ Dodaj točku</button>}
