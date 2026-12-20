@@ -1,10 +1,43 @@
-import { useEffect, useMemo, useState } from 'react';
-import { CircleMarker, MapContainer, TileLayer, useMap } from 'react-leaflet';
-import type { Spot, SpotComment, SpotStatus } from './types';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { ChangeEvent, CSSProperties, FormEvent } from 'react';
+import imageCompression from 'browser-image-compression';
+import proj4 from 'proj4';
+import {
+  CircleMarker,
+  MapContainer,
+  Pane,
+  Polygon,
+  Popup,
+  TileLayer,
+  Tooltip,
+  useMap,
+} from 'react-leaflet';
+import L, { type LatLngTuple, type Map as LeafletMap, type LeafletMouseEvent } from 'leaflet';
+import type { Profile, Spot, SpotComment, SpotStatus, VisitStatus } from './types';
 import { supabase } from './lib/supabase';
 
 type Tab = 'map' | 'guide';
 type BaseMap = 'topo' | 'street' | 'satellite';
+type ReportPhoto = { file: File; preview: string };
+type DguSheet = { name: string; minX: number; minY: number; maxX: number; maxY: number };
+type ProjectedBounds = { minX: number; minY: number; maxX: number; maxY: number };
+type ImportPoint = {
+  name: string;
+  lat: number;
+  lon: number;
+  elevation: number | null;
+  description: string | null;
+  included: boolean;
+  nearbySpotName: string | null;
+};
+type AdminRequest = {
+  id: string | number;
+  user_id: string;
+  message: string;
+  status: 'pending' | 'approved' | 'rejected';
+  created_at: string;
+  profiles?: { display_name: string | null } | { display_name: string | null }[] | null;
+};
 
 const STATUS_META: Record<SpotStatus, { label: string; color: string }> = {
   unexplored: { label: 'Neistraženo', color: '#e65f4f' },
@@ -12,6 +45,12 @@ const STATUS_META: Record<SpotStatus, { label: string; color: string }> = {
   confirmed: { label: 'Potvrđeno', color: '#4d9d70' },
   nothing: { label: 'Nema ništa', color: '#929994' },
   restricted: { label: 'Privatno / zabranjeno', color: '#303632' },
+};
+
+const VISIT_STATUS_LABEL: Record<VisitStatus, string> = {
+  confirmed: 'Potvrđen boulder',
+  promising: 'Obećavajuće',
+  nothing: 'Nema ništa / loša stijena',
 };
 
 const TILE_LAYERS: Record<BaseMap, { name: string; url: string; attribution: string }> = {
@@ -32,6 +71,278 @@ const TILE_LAYERS: Record<BaseMap, { name: string; url: string; attribution: str
   },
 };
 
+const EPSG_3765 = '+proj=tmerc +lat_0=0 +lon_0=16.5 +k=0.9999 +x_0=500000 +y_0=0 +ellps=GRS80 +towgs84=0,0,0,0,0,0,0 +units=m +no_defs';
+
+let dof2DataCache: DguSheet[] | null = null;
+let dof2FetchPromise: Promise<DguSheet[]> | null = null;
+
+function parseDof2Csv(text: string): DguSheet[] {
+  const lines = text.trim().split(/\r?\n/);
+  if (lines.length < 2) throw new Error('CSV datoteka DGU listova je prazna.');
+  const headers = lines[0].split(',');
+  const indexes = ['name', 'minX', 'minY', 'maxX', 'maxY'].map((column) => headers.indexOf(column));
+  if (indexes.some((index) => index < 0)) throw new Error('CSV nema očekivana polja za DGU listove.');
+  const rows: DguSheet[] = [];
+
+  for (let lineIndex = 1; lineIndex < lines.length; lineIndex += 1) {
+    const values: string[] = [];
+    let value = '';
+    let quoted = false;
+    const line = lines[lineIndex];
+    for (let index = 0; index < line.length; index += 1) {
+      const character = line[index];
+      if (character === '"') {
+        if (quoted && line[index + 1] === '"') {
+          value += '"';
+          index += 1;
+        } else {
+          quoted = !quoted;
+        }
+      } else if (character === ',' && !quoted) {
+        values.push(value);
+        value = '';
+      } else {
+        value += character;
+      }
+    }
+    values.push(value);
+    const [name, minX, minY, maxX, maxY] = indexes.map((index) => values[index] ?? '');
+    const bounds = [minX, minY, maxX, maxY].map(Number);
+    if (!name || !bounds.every(Number.isFinite)) {
+      throw new Error(`Neispravan redak ${lineIndex + 1} u CSV datoteci DGU listova.`);
+    }
+    rows.push({ name, minX: bounds[0], minY: bounds[1], maxX: bounds[2], maxY: bounds[3] });
+  }
+  return rows;
+}
+
+function loadDof2Data() {
+  if (dof2DataCache) return Promise.resolve(dof2DataCache);
+  if (!dof2FetchPromise) {
+    dof2FetchPromise = fetch('/dof2_hr.csv')
+      .then(async (response) => {
+        if (!response.ok) throw new Error(`DGU listove nije moguće učitati (HTTP ${response.status}).`);
+        return parseDof2Csv(await response.text());
+      })
+      .then((rows) => {
+        dof2DataCache = rows;
+        return rows;
+      })
+      .catch((error: unknown) => {
+        dof2FetchPromise = null;
+        throw error;
+      });
+  }
+  return dof2FetchPromise;
+}
+
+function projectedViewport(map: LeafletMap): ProjectedBounds {
+  const bounds = map.getBounds();
+  const corners = [
+    bounds.getNorthWest(),
+    bounds.getNorthEast(),
+    bounds.getSouthWest(),
+    bounds.getSouthEast(),
+  ].map(({ lat, lng }) => proj4('EPSG:4326', EPSG_3765, [lng, lat]));
+  const buffer = 1500;
+  return {
+    minX: Math.min(...corners.map(([x]) => x)) - buffer,
+    minY: Math.min(...corners.map(([, y]) => y)) - buffer,
+    maxX: Math.max(...corners.map(([x]) => x)) + buffer,
+    maxY: Math.max(...corners.map(([, y]) => y)) + buffer,
+  };
+}
+
+function DguSheetLayer({
+  enabled,
+  selectedNames,
+  onToggleSelection,
+  onNotice,
+  onCopyStatus,
+}: {
+  enabled: boolean;
+  selectedNames: string[];
+  onToggleSelection: (name: string) => void;
+  onNotice: (message: string) => void;
+  onCopyStatus: (message: string) => void;
+}) {
+  const map = useMap();
+  const [sheets, setSheets] = useState<DguSheet[]>([]);
+  const [zoom, setZoom] = useState(map.getZoom());
+  const [viewport, setViewport] = useState(() => projectedViewport(map));
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
+  const [hoveredSheetName, setHoveredSheetName] = useState('');
+  const [popupSheet, setPopupSheet] = useState<{ sheet: DguSheet; position: LatLngTuple } | null>(null);
+
+  useEffect(() => {
+    if (!enabled) return;
+    let active = true;
+    setError('');
+    setLoading(true);
+    void loadDof2Data()
+      .then((rows) => {
+        if (active) setSheets(rows);
+      })
+      .catch((loadError: unknown) => {
+        if (active) setError(loadError instanceof Error ? loadError.message : 'DGU listove nije moguće učitati.');
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => { active = false; };
+  }, [enabled]);
+
+  useEffect(() => {
+    const updateViewport = () => {
+      setZoom(map.getZoom());
+      setViewport(projectedViewport(map));
+    };
+    map.on('moveend zoomend', updateViewport);
+    updateViewport();
+    return () => { map.off('moveend zoomend', updateViewport); };
+  }, [map]);
+
+  const { visibleSheets, matchingCount } = useMemo(() => {
+    if (!enabled || loading || error || zoom < 11 || sheets.length === 0) {
+      return { visibleSheets: [] as DguSheet[], matchingCount: 0 };
+    }
+    const candidates = sheets.filter((sheet) => (
+      sheet.minX <= viewport.maxX
+      && sheet.maxX >= viewport.minX
+      && sheet.minY <= viewport.maxY
+      && sheet.maxY >= viewport.minY
+    ));
+    if (candidates.length <= 400) return { visibleSheets: candidates, matchingCount: candidates.length };
+    const centerX = (viewport.minX + viewport.maxX) / 2;
+    const centerY = (viewport.minY + viewport.maxY) / 2;
+    return {
+      visibleSheets: candidates
+        .sort((a, b) => {
+          const distanceA = (a.minX + a.maxX - 2 * centerX) ** 2 + (a.minY + a.maxY - 2 * centerY) ** 2;
+          const distanceB = (b.minX + b.maxX - 2 * centerX) ** 2 + (b.minY + b.maxY - 2 * centerY) ** 2;
+          return distanceA - distanceB;
+        })
+        .slice(0, 400),
+      matchingCount: candidates.length,
+    };
+  }, [enabled, error, loading, sheets, viewport, zoom]);
+
+  useEffect(() => {
+    if (!enabled) {
+      onNotice('');
+    } else if (loading) {
+      onNotice('Učitavanje DGU listova…');
+    } else if (error) {
+      onNotice(error);
+    } else if (zoom < 11) {
+      onNotice('Približi kartu za prikaz DGU listova (1:2000)');
+    } else if (matchingCount > 400) {
+      onNotice('Prikazano je 400 najbližih DGU listova. Približi kartu za detaljniji prikaz.');
+    } else {
+      onNotice('');
+    }
+  }, [enabled, error, loading, matchingCount, onNotice, zoom]);
+
+  useEffect(() => {
+    if (!enabled || zoom < 11 || visibleSheets.length === 0) {
+      setHoveredSheetName('');
+      setPopupSheet(null);
+      return;
+    }
+
+    let activeName = '';
+    const tooltip = L.tooltip({ sticky: true, direction: 'top' });
+    const findSheet = (event: LeafletMouseEvent) => {
+      const [x, y] = proj4('EPSG:4326', EPSG_3765, [event.latlng.lng, event.latlng.lat]);
+      return visibleSheets.find((sheet) => x >= sheet.minX && x <= sheet.maxX && y >= sheet.minY && y <= sheet.maxY);
+    };
+    const handleMouseMove = (event: LeafletMouseEvent) => {
+      const sheet = findSheet(event);
+      const nextName = sheet?.name ?? '';
+      if (nextName !== activeName) {
+        activeName = nextName;
+        setHoveredSheetName(nextName);
+      }
+      if (sheet) {
+        tooltip.setContent(sheet.name).setLatLng(event.latlng);
+        map.openTooltip(tooltip);
+      } else {
+        map.closeTooltip(tooltip);
+      }
+    };
+    const handleClick = (event: LeafletMouseEvent) => {
+      if (event.propagatedFrom?.options?.pane === 'overlayPane') return;
+      const sheet = findSheet(event);
+      if (sheet) setPopupSheet({ sheet, position: [event.latlng.lat, event.latlng.lng] });
+    };
+
+    map.on('mousemove', handleMouseMove);
+    map.on('click', handleClick);
+    return () => {
+      map.off('mousemove', handleMouseMove);
+      map.off('click', handleClick);
+      map.closeTooltip(tooltip);
+    };
+  }, [enabled, map, visibleSheets, zoom]);
+
+  return enabled && zoom >= 11 && !loading && !error ? (
+    <>
+      <Pane name="dof2-list-pane" style={{ zIndex: 350 }}>
+        {visibleSheets.map((sheet) => {
+          const selected = selectedNames.includes(sheet.name);
+          const hovered = hoveredSheetName === sheet.name;
+          const pathOptions = {
+            color: selected ? '#d07a35' : hovered ? '#243f2b' : '#385842',
+            weight: selected || hovered ? 2 : 1,
+            fillColor: selected ? '#e5a84f' : '#8ea98b',
+            fillOpacity: selected ? 0.3 : hovered ? 0.17 : 0.09,
+          };
+          const corners: LatLngTuple[] = [
+            [sheet.minX, sheet.minY],
+            [sheet.maxX, sheet.minY],
+            [sheet.maxX, sheet.maxY],
+            [sheet.minX, sheet.maxY],
+          ].map(([x, y]) => {
+            const [lon, lat] = proj4(EPSG_3765, 'EPSG:4326', [x, y]);
+            return [lat, lon];
+          });
+          return (
+            <Polygon
+              key={sheet.name}
+              positions={corners}
+              pane="dof2-list-pane"
+              pathOptions={pathOptions}
+            />
+          );
+        })}
+      </Pane>
+      {popupSheet && (
+        <Popup pane="popupPane" position={popupSheet.position} autoPan={false} eventHandlers={{ remove: () => setPopupSheet(null) }}>
+          <div className="dgu-popup">
+            <strong>{popupSheet.sheet.name}</strong>
+            <button type="button" onClick={(event) => {
+              event.stopPropagation();
+              void (async () => {
+                try {
+                  await navigator.clipboard.writeText(popupSheet.sheet.name);
+                  onCopyStatus(`Oznaka ${popupSheet.sheet.name} kopirana.`);
+                } catch {
+                  onCopyStatus('Oznaku nije moguće kopirati iz ovog preglednika.');
+                }
+              })();
+            }}>Kopiraj oznaku</button>
+            <button type="button" onClick={(event) => {
+              event.stopPropagation();
+              onToggleSelection(popupSheet.sheet.name);
+            }}>{selectedNames.includes(popupSheet.sheet.name) ? 'Ukloni s popisa' : 'Dodaj na popis za DGU'}</button>
+          </div>
+        </Popup>
+      )}
+    </>
+  ) : null;
+}
+
 function MapResizer({ panelOpen }: { panelOpen: boolean }) {
   const map = useMap();
   useEffect(() => {
@@ -43,6 +354,28 @@ function MapResizer({ panelOpen }: { panelOpen: boolean }) {
 
 function formatCoordinates(value: number) {
   return value.toFixed(5);
+}
+
+function distanceMeters(lat1: number, lon1: number, lat2: number, lon2: number) {
+  const radians = (degrees: number) => degrees * Math.PI / 180;
+  const dLat = radians(lat2 - lat1);
+  const dLon = radians(lon2 - lon1);
+  const a = Math.sin(dLat / 2) ** 2
+    + Math.cos(radians(lat1)) * Math.cos(radians(lat2)) * Math.sin(dLon / 2) ** 2;
+  return 6371000 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+function nearbySpotName(lat: number, lon: number, spots: Spot[]) {
+  const nearby = spots
+    .map((spot) => ({ spot, distance: distanceMeters(lat, lon, spot.lat, spot.lon) }))
+    .filter(({ distance }) => distance <= 15)
+    .sort((a, b) => a.distance - b.distance)[0];
+  return nearby?.spot.name ?? null;
+}
+
+function parseCoordinate(value: string, min: number, max: number) {
+  const coordinate = Number(value.trim());
+  return Number.isFinite(coordinate) && coordinate >= min && coordinate <= max ? coordinate : null;
 }
 
 function getPhotoUrls(value: SpotComment['photo_urls']): string[] {
@@ -78,7 +411,7 @@ function downloadGpx(spot: Spot) {
     ? `\n      <desc>${escapeXml(spot.description)}</desc>`
     : '';
   const gpxDocument = `<?xml version="1.0" encoding="UTF-8"?>
-<gpx version="1.1" creator="Medvednica Boulder Atlas" xmlns="http://www.topografix.com/GPX/1/1">
+<gpx version="1.1" creator="Medvednica Boulder Hunt" xmlns="http://www.topografix.com/GPX/1/1">
   <wpt lat="${spot.lat}" lon="${spot.lon}">${elevation}
     <name>${escapeXml(spot.name)}</name>${description}
   </wpt>
@@ -91,53 +424,270 @@ function downloadGpx(spot: Spot) {
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+function verificationLabel(spot: Spot) {
+  if (spot.is_verified) return 'Verificirano';
+  if (spot.status !== 'unexplored') return 'Neverificirano';
+  return null;
+}
+
 function SpotDetails({
   spot,
+  profile,
   onClose,
+  onRefresh,
+  onSpotUpdated,
+  onImageOpen,
 }: {
   spot: Spot;
+  profile: Profile | null;
   onClose: () => void;
+  onRefresh: () => Promise<void>;
+  onSpotUpdated: (spot: Spot) => void;
+  onImageOpen: (url: string) => void;
 }) {
   const [comments, setComments] = useState<SpotComment[]>([]);
   const [commentsLoading, setCommentsLoading] = useState(true);
   const [commentsError, setCommentsError] = useState('');
+  const [commentText, setCommentText] = useState('');
+  const [isVisit, setIsVisit] = useState(false);
+  const [suggestedStatus, setSuggestedStatus] = useState<VisitStatus>('confirmed');
+  const [photos, setPhotos] = useState<ReportPhoto[]>([]);
+  const photosRef = useRef(photos);
+  photosRef.current = photos;
+  const [submitting, setSubmitting] = useState(false);
+  const [reportError, setReportError] = useState('');
+  const [adminError, setAdminError] = useState('');
+  const [adminBusy, setAdminBusy] = useState(false);
+  const [editStatus, setEditStatus] = useState<SpotStatus>(spot.status);
+  const [editVerified, setEditVerified] = useState(spot.is_verified);
+  const [editName, setEditName] = useState(spot.name);
+  const [editLatitude, setEditLatitude] = useState(String(spot.lat));
+  const [editLongitude, setEditLongitude] = useState(String(spot.lon));
+  const [editElevation, setEditElevation] = useState(spot.elevation?.toString() ?? '');
+  const [editSheetCode, setEditSheetCode] = useState(spot.sheet_code ?? '');
+  const [editDescription, setEditDescription] = useState(spot.description ?? '');
+  const [editLidarRating, setEditLidarRating] = useState(spot.lidar_rating?.toString() ?? '');
+  const [authorEditing, setAuthorEditing] = useState(false);
+  const [authorEditBusy, setAuthorEditBusy] = useState(false);
+  const [authorEditError, setAuthorEditError] = useState('');
 
-  useEffect(() => {
-    let active = true;
-    async function loadComments() {
-      setComments([]);
-      setCommentsError('');
-      setCommentsLoading(true);
-      if (!supabase) {
-        setCommentsError('Povezivanje sa Supabaseom nije konfigurirano.');
-        setCommentsLoading(false);
-        return;
-      }
-      const { data, error } = await supabase
-        .from('comments')
-        .select('*, profiles(display_name)')
-        .eq('spot_id', spot.id);
-      if (!active) return;
-      if (error) {
-        setCommentsError(`Komentari se ne mogu učitati: ${error.message}`);
-      } else {
-        const sorted = (data ?? []).slice().sort((a, b) => {
-          const dateA = 'created_at' in a && a.created_at ? new Date(a.created_at).getTime() : 0;
-          const dateB = 'created_at' in b && b.created_at ? new Date(b.created_at).getTime() : 0;
-          return dateB - dateA;
-        });
-        setComments(sorted as SpotComment[]);
-      }
+  const loadComments = useCallback(async () => {
+    if (!supabase) {
+      setCommentsError('Povezivanje sa Supabaseom nije konfigurirano.');
       setCommentsLoading(false);
+      return;
     }
-    void loadComments();
-    return () => {
-      active = false;
-    };
+    setCommentsLoading(true);
+    const { data, error } = await supabase
+      .from('comments')
+      .select('*, profiles(display_name)')
+      .eq('spot_id', spot.id)
+      .order('created_at', { ascending: false });
+    if (error) {
+      setCommentsError(`Komentari se ne mogu učitati: ${error.message}`);
+    } else {
+      setCommentsError('');
+      setComments((data ?? []) as SpotComment[]);
+    }
+    setCommentsLoading(false);
   }, [spot.id]);
 
+  useEffect(() => {
+    void loadComments();
+  }, [loadComments]);
+
+  useEffect(() => {
+    setAuthorEditing(false);
+    setEditStatus(spot.status);
+    setEditVerified(spot.is_verified);
+    setEditName(spot.name);
+    setEditLatitude(String(spot.lat));
+    setEditLongitude(String(spot.lon));
+    setEditElevation(spot.elevation?.toString() ?? '');
+    setEditSheetCode(spot.sheet_code ?? '');
+    setEditDescription(spot.description ?? '');
+    setEditLidarRating(spot.lidar_rating?.toString() ?? '');
+    setAuthorEditError('');
+  }, [spot]);
+
+  useEffect(() => () => {
+    photosRef.current.forEach(({ preview }) => URL.revokeObjectURL(preview));
+  }, []);
+
   const status = STATUS_META[spot.status] ?? STATUS_META.unexplored;
+  const verification = verificationLabel(spot);
   const mapyUrl = `https://mapy.com/turisticka?source=coor&id=${spot.lon}%2C${spot.lat}&x=${spot.lon}&y=${spot.lat}&z=16`;
+
+  async function handlePhotoChange(event: ChangeEvent<HTMLInputElement>) {
+    const selected = Array.from(event.target.files ?? []);
+    event.target.value = '';
+    const available = 3 - photos.length;
+    if (selected.length > available) {
+      setReportError('Možete priložiti najviše 3 slike po izvještaju.');
+    } else {
+      setReportError('');
+    }
+    const next = selected.slice(0, available).filter((file) => file.type.startsWith('image/'));
+    setPhotos((current) => [
+      ...current,
+      ...next.map((file) => ({ file, preview: URL.createObjectURL(file) })),
+    ]);
+  }
+
+  function removePhoto(index: number) {
+    setPhotos((current) => {
+      const selected = current[index];
+      if (selected) URL.revokeObjectURL(selected.preview);
+      return current.filter((_, photoIndex) => photoIndex !== index);
+    });
+  }
+
+  async function submitReport(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!supabase || !profile) return;
+    if (isVisit && !suggestedStatus) {
+      setReportError('Odaberite što ste pronašli na lokaciji.');
+      return;
+    }
+    if (!commentText.trim() && photos.length === 0 && !isVisit) {
+      setReportError('Dodajte komentar, fotografiju ili označite terenski posjet.');
+      return;
+    }
+    setSubmitting(true);
+    setReportError('');
+    const uploadedUrls: string[] = [];
+    try {
+      for (const { file } of photos) {
+        const compressed = await imageCompression(file, {
+          maxWidthOrHeight: 1600,
+          maxSizeMB: 0.3,
+          fileType: 'image/webp',
+        });
+        const path = `${profile.id}/${Date.now()}_${crypto.randomUUID()}.webp`;
+        const { error: uploadError } = await supabase.storage
+          .from('spot-photos')
+          .upload(path, compressed, { contentType: 'image/webp', upsert: false });
+        if (uploadError) throw new Error(`Slika se ne može učitati: ${uploadError.message}`);
+        const { data } = supabase.storage.from('spot-photos').getPublicUrl(path);
+        uploadedUrls.push(data.publicUrl);
+      }
+
+      const { error } = await supabase.from('comments').insert({
+        spot_id: spot.id,
+        user_id: profile.id,
+        body: commentText.trim() || null,
+        photo_urls: uploadedUrls,
+        is_visit: isVisit,
+        suggested_status: isVisit ? suggestedStatus : null,
+      });
+      if (error) throw new Error(`Izvještaj se ne može spremiti: ${error.message}`);
+      setCommentText('');
+      setIsVisit(false);
+      setSuggestedStatus('confirmed');
+      photos.forEach(({ preview }) => URL.revokeObjectURL(preview));
+      setPhotos([]);
+      await Promise.all([loadComments(), onRefresh()]);
+    } catch (error) {
+      setReportError(error instanceof Error ? error.message : 'Došlo je do pogreške pri slanju izvještaja.');
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  async function updateSpot(values: Partial<Spot>) {
+    if (!supabase) return;
+    setAdminBusy(true);
+    setAdminError('');
+    const { error } = await supabase.from('spots').update(values).eq('id', spot.id);
+    if (error) {
+      setAdminError(`Promjena točke nije uspjela: ${error.message}`);
+    } else {
+      const next = { ...spot, ...values };
+      onSpotUpdated(next);
+      await onRefresh();
+    }
+    setAdminBusy(false);
+  }
+
+  async function saveAuthorEdits() {
+    if (!supabase || !profile || spot.created_by !== profile.id) return;
+    const lat = Number(editLatitude);
+    const lon = Number(editLongitude);
+    const elevation = editElevation.trim() === '' ? null : Number(editElevation);
+    const rating = editLidarRating === '' ? null : Number(editLidarRating);
+    if (!editName.trim()) {
+      setAuthorEditError('Naziv točke je obavezan.');
+      return;
+    }
+    if (!editLatitude.trim() || !editLongitude.trim() || !Number.isFinite(lat) || lat < -90 || lat > 90 || !Number.isFinite(lon) || lon < -180 || lon > 180) {
+      setAuthorEditError('Unesi valjane GPS koordinate.');
+      return;
+    }
+    if (elevation !== null && !Number.isFinite(elevation)) {
+      setAuthorEditError('Visina mora biti broj ili prazna.');
+      return;
+    }
+    if (rating !== null && (!Number.isInteger(rating) || rating < 1 || rating > 5)) {
+      setAuthorEditError('Odaberi ocjenu od 1 do 5 ili ukloni ocjenu.');
+      return;
+    }
+    setAuthorEditBusy(true);
+    setAuthorEditError('');
+    const updatedValues = {
+      name: editName.trim(),
+      lat,
+      lon,
+      elevation,
+      status: editStatus,
+      lidar_rating: rating,
+      sheet_code: editSheetCode.trim() || null,
+      description: editDescription.trim() || null,
+    };
+    const { error } = await supabase.rpc('update_own_spot_details', {
+      p_spot_id: String(spot.id),
+      p_changes: updatedValues,
+    });
+    if (error) {
+      setAuthorEditError(`Izmjene se ne mogu spremiti: ${error.message}`);
+      setAuthorEditBusy(false);
+      return;
+    }
+    onSpotUpdated({ ...spot, ...updatedValues });
+    setAuthorEditing(false);
+    await onRefresh();
+    setAuthorEditBusy(false);
+  }
+
+  function openAuthorEditor() {
+    setEditStatus(spot.status);
+    setEditName(spot.name);
+    setEditLatitude(String(spot.lat));
+    setEditLongitude(String(spot.lon));
+    setEditElevation(spot.elevation?.toString() ?? '');
+    setEditSheetCode(spot.sheet_code ?? '');
+    setEditDescription(spot.description ?? '');
+    setEditLidarRating(spot.lidar_rating?.toString() ?? '');
+    setAuthorEditError('');
+    setAuthorEditing(true);
+  }
+
+  function cancelAuthorEditing() {
+    setAuthorEditing(false);
+    setAuthorEditError('');
+  }
+
+  async function deleteSpot() {
+    if (!supabase || !window.confirm(`Želite li obrisati točku „${spot.name}”?`)) return;
+    setAdminBusy(true);
+    const { error } = await supabase.from('spots').delete().eq('id', spot.id);
+    if (error) {
+      setAdminError(`Točka se ne može obrisati: ${error.message}`);
+      setAdminBusy(false);
+    } else {
+      onClose();
+      await onRefresh();
+    }
+  }
 
   return (
     <aside className="spot-panel" aria-label={`Detalji lokacije ${spot.name}`}>
@@ -146,40 +696,106 @@ function SpotDetails({
         <div className="panel-heading">
           <div>
             <p className="eyebrow">TERENSKA LOKACIJA</p>
-            <h2>{spot.name || 'Neimenovana lokacija'}</h2>
+            <div className="spot-title-row">
+              <h2>{spot.name || 'Neimenovana lokacija'}</h2>
+              {profile?.id === spot.created_by && !authorEditing && (
+                <button
+                  type="button"
+                  className="spot-edit-toggle"
+                  aria-label="Uredi podatke točke"
+                  title="Uredi podatke točke"
+                  onClick={openAuthorEditor}
+                >
+                  ✎
+                </button>
+              )}
+            </div>
           </div>
           <button className="icon-button close-button" onClick={onClose} aria-label="Zatvori detalje">×</button>
         </div>
-        <span className="status-badge" style={{ '--status-color': status.color } as React.CSSProperties}>
-          <span className="status-dot" />
-          {status.label}
-        </span>
 
-        <div className="spot-stats">
-          <div className="stat-card">
+        <div className="spot-primary-info">
+          <div className="stat-card spot-primary-rating">
             <span className="stat-icon">✳</span>
             <span className="stat-label">LiDAR ocjena</span>
             <strong>{spot.lidar_rating ? `${spot.lidar_rating} / 5` : 'Nije ocijenjeno'}</strong>
           </div>
+          {spot.description && (
+            <section className="description-section">
+              <h3>Komentar</h3>
+              <p>{spot.description}</p>
+            </section>
+          )}
+        </div>
+        {profile?.id === spot.created_by && authorEditing && (
+          <section className="author-spot-editor">
+            <h3>Uredi podatke točke</h3>
+            <label className="form-field">
+              <span>Naziv *</span>
+              <input required maxLength={100} value={editName} onChange={(event) => setEditName(event.target.value)} />
+            </label>
+            <label className="form-field">
+              <span>LiDAR ocjena</span>
+              <select value={editLidarRating} onChange={(event) => setEditLidarRating(event.target.value)}>
+                <option value="">Bez ocjene</option>
+                {[1, 2, 3, 4, 5].map((rating) => <option value={rating} key={rating}>{rating} / 5</option>)}
+              </select>
+            </label>
+            <label className="form-field">
+              <span>Komentar / opis</span>
+              <textarea rows={3} maxLength={500} value={editDescription} onChange={(event) => setEditDescription(event.target.value)} />
+            </label>
+            <div className="coordinate-fields">
+              <label className="form-field">
+                <span>Geografska širina (lat) *</span>
+                <input type="number" step="any" required value={editLatitude} onChange={(event) => setEditLatitude(event.target.value)} />
+              </label>
+              <label className="form-field">
+                <span>Geografska dužina (lon) *</span>
+                <input type="number" step="any" required value={editLongitude} onChange={(event) => setEditLongitude(event.target.value)} />
+              </label>
+            </div>
+            <label className="form-field">
+              <span>Nadmorska visina (m)</span>
+              <input type="number" step="any" value={editElevation} onChange={(event) => setEditElevation(event.target.value)} placeholder="Nije navedena" />
+            </label>
+            <label className="form-field">
+              <span>Status</span>
+              <select value={editStatus} onChange={(event) => setEditStatus(event.target.value as SpotStatus)}>
+                {Object.entries(STATUS_META).map(([value, meta]) => <option value={value} key={value}>{meta.label}</option>)}
+              </select>
+            </label>
+            <label className="form-field">
+              <span>DGU list</span>
+              <input maxLength={60} value={editSheetCode} onChange={(event) => setEditSheetCode(event.target.value)} />
+            </label>
+            {authorEditError && <p className="inline-error">{authorEditError}</p>}
+            <div className="author-edit-actions">
+              <button type="button" className="button button-secondary" disabled={authorEditBusy} onClick={cancelAuthorEditing}>Odustani</button>
+              <button type="button" className="button button-primary" disabled={authorEditBusy} onClick={() => void saveAuthorEdits()}>
+                {authorEditBusy ? 'Spremanje…' : 'Spremi promjene'}
+              </button>
+            </div>
+            <p className="author-edit-note">Odobrenje i verifikaciju mogu mijenjati samo Lovci.</p>
+          </section>
+        )}
+        <div className="spot-badges">
+          <span className="status-badge" style={{ '--status-color': status.color } as CSSProperties}>
+            <span className="status-dot" />
+            {status.label}
+          </span>
+          {verification && <span className={`verification-badge ${spot.is_verified ? 'verified' : 'unverified'}`}>{verification}</span>}
+        </div>
+        <p className="spot-author">Tragač: <strong>{spot.author_name || 'Nepoznato'}</strong></p>
+        <p className="spot-counter">{spot.visit_count} posjeta · {spot.photo_count} slika · {spot.comment_count} komentara</p>
+        <div className="spot-stats single-stat">
           <div className="stat-card">
             <span className="stat-icon">↗</span>
             <span className="stat-label">Nadmorska visina</span>
             <strong>{spot.elevation !== null ? `${spot.elevation} m` : '—'}</strong>
           </div>
         </div>
-
-        {spot.sheet_code && (
-          <div className="detail-row">
-            <span>DGU list</span>
-            <strong>{spot.sheet_code}</strong>
-          </div>
-        )}
-        {spot.description && (
-          <section className="description-section">
-            <h3>Opis lokacije</h3>
-            <p>{spot.description}</p>
-          </section>
-        )}
+        {spot.sheet_code && <div className="detail-row"><span>DGU list</span><strong>{spot.sheet_code}</strong></div>}
         <div className="coordinates">
           <span>KOORDINATE</span>
           <strong>{formatCoordinates(spot.lat)}° N, {formatCoordinates(spot.lon)}° E</strong>
@@ -193,6 +809,92 @@ function SpotDetails({
           </button>
         </div>
 
+        {profile && (
+          <form className="report-form" onSubmit={(event) => void submitReport(event)}>
+            <h3>Dodaj izvještaj s terena</h3>
+            <textarea
+              value={commentText}
+              onChange={(event) => setCommentText(event.target.value)}
+              placeholder="Podijeli zapažanje o lokaciji…"
+              rows={3}
+              aria-label="Tekst izvještaja"
+            />
+            <label className="visit-checkbox">
+              <input type="checkbox" checked={isVisit} onChange={(event) => setIsVisit(event.target.checked)} />
+              <span>Bio/la sam na lokaciji</span>
+            </label>
+            {isVisit && (
+              <label className="form-field">
+                <span>Što si našao/la? *</span>
+                <select required value={suggestedStatus} onChange={(event) => setSuggestedStatus(event.target.value as VisitStatus)}>
+                  {Object.entries(VISIT_STATUS_LABEL).map(([value, label]) => <option value={value} key={value}>{label}</option>)}
+                </select>
+              </label>
+            )}
+            <div className="photo-upload-row">
+              <label className="photo-picker">
+                <input type="file" accept="image/*" multiple onChange={(event) => void handlePhotoChange(event)} disabled={photos.length >= 3} />
+                + Priloži slike ({photos.length}/3)
+              </label>
+              <span>Slike se komprimiraju prije prijenosa</span>
+            </div>
+            {photos.length > 0 && (
+              <div className="upload-previews">
+                {photos.map((photo, index) => (
+                  <div className="upload-preview" key={photo.preview}>
+                    <img src={photo.preview} alt={`Pregled slike ${index + 1}`} />
+                    <button type="button" onClick={() => removePhoto(index)} aria-label="Ukloni sliku">×</button>
+                  </div>
+                ))}
+              </div>
+            )}
+            {reportError && <p className="inline-error">{reportError}</p>}
+            <button type="submit" className="button button-primary report-submit" disabled={submitting}>
+              {submitting ? 'Slanje izvještaja…' : 'Objavi izvještaj'}
+            </button>
+          </form>
+        )}
+
+        {profile?.is_admin && (
+          <section className="admin-spot-tools">
+            <h3>Alati Lovca</h3>
+            {!spot.is_verified && spot.status !== 'unexplored' && (
+              <button
+                className="button verify-button"
+                disabled={adminBusy}
+                onClick={() => void updateSpot({ is_verified: true })}
+              >
+                Potvrdi status
+              </button>
+            )}
+            <label className="form-field">
+              <span>Status</span>
+              <select value={editStatus} onChange={(event) => setEditStatus(event.target.value as SpotStatus)}>
+                {Object.entries(STATUS_META).map(([value, meta]) => <option value={value} key={value}>{meta.label}</option>)}
+              </select>
+            </label>
+            <label className="visit-checkbox">
+              <input type="checkbox" checked={editVerified} onChange={(event) => setEditVerified(event.target.checked)} />
+              <span>Verificirano</span>
+            </label>
+            <label className="form-field">
+              <span>Opis lokacije</span>
+              <textarea rows={3} value={editDescription} onChange={(event) => setEditDescription(event.target.value)} />
+            </label>
+            <button
+              className="button button-secondary report-submit"
+              disabled={adminBusy}
+              onClick={() => void updateSpot({ status: editStatus, is_verified: editVerified, description: editDescription })}
+            >
+              Spremi izmjene
+            </button>
+            <button className="button delete-button report-submit" disabled={adminBusy} onClick={() => void deleteSpot()}>
+              Obriši točku
+            </button>
+            {adminError && <p className="inline-error">{adminError}</p>}
+          </section>
+        )}
+
         <section className="comments-section">
           <div className="section-title">
             <h3>Bilješke s terena</h3>
@@ -203,30 +905,29 @@ function SpotDetails({
           ) : commentsError ? (
             <p className="error-message">{commentsError}</p>
           ) : comments.length === 0 ? (
-            <div className="empty-comments">
-              <span>⌁</span>
-              <p>Još nema bilješki za ovu lokaciju.</p>
-            </div>
+            <div className="empty-comments"><span>⌁</span><p>Još nema bilješki za ovu lokaciju.</p></div>
           ) : (
             <div className="comment-list">
               {comments.map((comment) => {
-                const photos = getPhotoUrls(comment.photo_urls);
-                const text = comment.content ?? comment.comment ?? comment.body;
+                const commentPhotos = getPhotoUrls(comment.photo_urls);
                 return (
                   <article className="comment-card" key={comment.id}>
                     <div className="comment-meta">
                       <strong>{profileName(comment.profiles) || 'Anonimni istraživač'}</strong>
-                      {comment.created_at && (
-                        <time>{new Date(comment.created_at).toLocaleDateString('hr-HR')}</time>
-                      )}
+                      {comment.created_at && <time>{new Date(comment.created_at).toLocaleDateString('hr-HR')}</time>}
                     </div>
-                    {text && <p>{text}</p>}
-                    {photos.length > 0 && (
+                    {comment.is_visit && (
+                      <span className="visit-report-badge">
+                        Terenski posjet · {comment.suggested_status ? VISIT_STATUS_LABEL[comment.suggested_status] : 'Nalaz nije naveden'}
+                      </span>
+                    )}
+                    {comment.body && <p>{comment.body}</p>}
+                    {commentPhotos.length > 0 && (
                       <div className="photo-grid">
-                        {photos.map((url, index) => (
-                          <a href={url} target="_blank" rel="noreferrer" key={`${url}-${index}`}>
+                        {commentPhotos.map((url, index) => (
+                          <button type="button" onClick={() => onImageOpen(url)} key={`${url}-${index}`} aria-label="Otvori sliku uvećano">
                             <img src={url} alt={`Fotografija s lokacije ${spot.name}`} loading="lazy" />
-                          </a>
+                          </button>
                         ))}
                       </div>
                     )}
@@ -241,53 +942,860 @@ function SpotDetails({
   );
 }
 
+function authErrorMessage(message: string, code?: string, action: 'login' | 'register' = 'login') {
+  const detail = `${code ?? ''} ${message}`.toLowerCase();
+  if (detail.includes('invalid login credentials') || code === 'invalid_credentials') return 'Pogrešan email ili lozinka.';
+  if (detail.includes('user already registered') || detail.includes('already been registered') || code === 'user_already_exists') {
+    return 'Korisnik s tim emailom već postoji.';
+  }
+  if (detail.includes('at least 6 characters') || detail.includes('should be at least') || code === 'weak_password') {
+    return 'Lozinka mora imati najmanje 6 znakova.';
+  }
+  if (detail.includes('invalid email') || code === 'email_address_invalid') return 'Email adresa nije valjana.';
+  return action === 'register'
+    ? 'Registracija nije uspjela. Provjeri podatke i pokušaj ponovno.'
+    : 'Prijava nije uspjela. Provjeri podatke i pokušaj ponovno.';
+}
+
+function AuthModal({
+  onClose,
+  onAuthenticated,
+}: {
+  onClose: () => void;
+  onAuthenticated: (userId: string, profileError?: string) => Promise<void>;
+}) {
+  const [mode, setMode] = useState<'login' | 'register'>('login');
+  const [displayName, setDisplayName] = useState('');
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!supabase) {
+      setError('Povezivanje sa Supabaseom nije konfigurirano.');
+      return;
+    }
+    if (mode === 'register' && !displayName.trim()) {
+      setError('Unesi nadimak.');
+      return;
+    }
+    if (mode === 'register' && password !== confirmPassword) {
+      setError('Lozinke se ne podudaraju.');
+      return;
+    }
+    setBusy(true);
+    setError('');
+    if (mode === 'login') {
+      const { data, error: authError } = await supabase.auth.signInWithPassword({
+        email: email.trim(),
+        password,
+      });
+      if (authError) {
+        setError(authErrorMessage(authError.message, authError.code));
+        setBusy(false);
+      } else if (data.user) {
+        await onAuthenticated(data.user.id);
+      } else {
+        setError('Prijava nije uspjela. Pokušaj ponovno.');
+        setBusy(false);
+      }
+      return;
+    }
+
+    const { data, error: authError } = await supabase.auth.signUp({
+      email: email.trim(),
+      password,
+      options: { data: { display_name: displayName.trim() } },
+    });
+    if (authError) {
+      setError(authErrorMessage(authError.message, authError.code, 'register'));
+      setBusy(false);
+      return;
+    }
+    if (!data.user || !data.session) {
+      setError('Registracija nije dovršila prijavu. Provjeri postavke potvrde e-pošte i pokušaj ponovno.');
+      setBusy(false);
+      return;
+    }
+    const { data: updatedProfile, error: profileUpdateError } = await supabase
+      .from('profiles')
+      .update({ display_name: displayName.trim() })
+      .eq('id', data.user.id)
+      .select('id')
+      .maybeSingle();
+    if (profileUpdateError) {
+      await onAuthenticated(
+        data.user.id,
+        `Registracija je uspjela, ali nadimak nije moguće spremiti: ${profileUpdateError.message}`,
+      );
+      return;
+    }
+    if (!updatedProfile) {
+      await onAuthenticated(
+        data.user.id,
+        'Registracija je uspjela, ali profilni redak ne postoji. U Supabaseu treba omogućiti automatsko stvaranje profila za novog korisnika.',
+      );
+      return;
+    }
+    await onAuthenticated(data.user.id);
+  }
+
+  return (
+    <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
+      <section className="dialog-card auth-dialog" role="dialog" aria-modal="true" aria-labelledby="auth-title">
+        <button type="button" className="icon-button dialog-close" onClick={onClose} aria-label="Zatvori">×</button>
+        <span className="dialog-kicker">DOBRODOŠLI NA TEREN</span>
+        <h2 id="auth-title">{mode === 'login' ? 'Prijava' : 'Registracija'}</h2>
+        <div className="auth-mode-tabs" role="tablist" aria-label="Način autentifikacije">
+          <button type="button" role="tab" disabled={busy} aria-selected={mode === 'login'} className={mode === 'login' ? 'active' : ''} onClick={() => { setMode('login'); setError(''); }}>Prijava</button>
+          <button type="button" role="tab" disabled={busy} aria-selected={mode === 'register'} className={mode === 'register' ? 'active' : ''} onClick={() => { setMode('register'); setError(''); }}>Registracija</button>
+        </div>
+        <form onSubmit={(event) => void submit(event)}>
+          {mode === 'register' && (
+            <label className="form-field">
+              <span>Nadimak</span>
+              <input autoComplete="nickname" required maxLength={60} value={displayName} onChange={(event) => { setDisplayName(event.target.value); setError(''); }} />
+            </label>
+          )}
+          <label className="form-field">
+            <span>Email</span>
+            <input type="email" autoComplete="email" required value={email} onChange={(event) => { setEmail(event.target.value); setError(''); }} placeholder="ime@primjer.hr" />
+          </label>
+          <label className="form-field">
+            <span>Lozinka</span>
+            <input
+              type="password"
+              autoComplete={mode === 'login' ? 'current-password' : 'new-password'}
+              minLength={mode === 'register' ? 6 : undefined}
+              required
+              value={password}
+              onInvalid={(event) => {
+                if (event.currentTarget.validity.tooShort) setError('Lozinka mora imati najmanje 6 znakova.');
+              }}
+              onChange={(event) => { setPassword(event.target.value); setError(''); }}
+            />
+          </label>
+          {mode === 'register' && (
+            <label className="form-field">
+              <span>Potvrdi lozinku</span>
+              <input type="password" autoComplete="new-password" minLength={6} required value={confirmPassword} onInvalid={(event) => {
+                if (event.currentTarget.validity.tooShort) setError('Lozinka mora imati najmanje 6 znakova.');
+              }} onChange={(event) => { setConfirmPassword(event.target.value); setError(''); }} />
+            </label>
+          )}
+          {error && <p className="inline-error">{error}</p>}
+          <button className="button button-primary dialog-submit" disabled={busy}>
+            {busy ? 'Obrada…' : mode === 'login' ? 'Prijava' : 'Registracija'}
+          </button>
+        </form>
+      </section>
+    </div>
+  );
+}
+
+function AddSpotModal({
+  userId,
+  spots,
+  isAdmin,
+  onClose,
+  onRequestAdmin,
+  onSaved,
+}: {
+  userId: string;
+  spots: Spot[];
+  isAdmin: boolean;
+  onClose: () => void;
+  onRequestAdmin: () => void;
+  onSaved: () => Promise<void>;
+}) {
+  const [latitude, setLatitude] = useState('');
+  const [longitude, setLongitude] = useState('');
+  const [name, setName] = useState('');
+  const [description, setDescription] = useState('');
+  const [accuracy, setAccuracy] = useState<number | null>(null);
+  const [confirmNearby, setConfirmNearby] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [locating, setLocating] = useState(false);
+  const [error, setError] = useState('');
+
+  const lat = parseCoordinate(latitude, -90, 90);
+  const lon = parseCoordinate(longitude, -180, 180);
+  const nearbyName = lat !== null && lon !== null ? nearbySpotName(lat, lon, spots) : null;
+
+  function updateLatitude(value: string) {
+    const pair = value.trim().match(/^([-+]?\d+(?:\.\d+)?)\s*[,;]\s*([-+]?\d+(?:\.\d+)?)$/);
+    if (pair) {
+      setLatitude(pair[1]);
+      setLongitude(pair[2]);
+    } else {
+      setLatitude(value);
+    }
+    setConfirmNearby(false);
+    setError('');
+  }
+
+  function useCurrentLocation() {
+    if (!navigator.geolocation) {
+      setError('Ovaj preglednik ne podržava geolokaciju.');
+      return;
+    }
+    setLocating(true);
+    setError('');
+    navigator.geolocation.getCurrentPosition(
+      (position) => {
+        setLatitude(String(position.coords.latitude));
+        setLongitude(String(position.coords.longitude));
+        setAccuracy(position.coords.accuracy);
+        setConfirmNearby(false);
+        setLocating(false);
+      },
+      (locationError) => {
+        setError(`Lokaciju nije moguće dohvatiti: ${locationError.message}`);
+        setLocating(false);
+      },
+      { enableHighAccuracy: true },
+    );
+  }
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!supabase || lat === null || lon === null) {
+      setError('Unesi valjane GPS koordinate.');
+      return;
+    }
+    if (nearbyName && !confirmNearby) {
+      setConfirmNearby(false);
+      setError('Potvrdi da ipak želiš spremiti točku koja je blizu postojeće.');
+      return;
+    }
+    setSaving(true);
+    setError('');
+    const { error: saveError } = await supabase.from('spots').insert({
+      name: name.trim(),
+      lat,
+      lon,
+      description: description.trim() || null,
+      status: 'unexplored',
+      is_verified: false,
+      approved: true,
+      created_by: userId,
+    });
+    if (saveError) {
+      setError(`Točku nije moguće spremiti: ${saveError.message}`);
+      setSaving(false);
+      return;
+    }
+    await onSaved();
+    onClose();
+  }
+
+  return (
+    <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
+      <section className="dialog-card add-spot-dialog" role="dialog" aria-modal="true" aria-labelledby="add-spot-title">
+        <button type="button" className="icon-button dialog-close" onClick={onClose} aria-label="Zatvori">×</button>
+        <span className="dialog-kicker">GPS KOORDINATE</span>
+        <h2 id="add-spot-title">Dodaj točku</h2>
+        <form onSubmit={(event) => void submit(event)}>
+          <div className="coordinate-fields">
+            <label className="form-field">
+              <span>Lat *</span>
+              <input inputMode="decimal" required value={latitude} onChange={(event) => updateLatitude(event.target.value)} placeholder="45.89123" />
+            </label>
+            <label className="form-field">
+              <span>Lon *</span>
+              <input inputMode="decimal" required value={longitude} onChange={(event) => { setLongitude(event.target.value); setConfirmNearby(false); setError(''); }} placeholder="15.94210" />
+            </label>
+          </div>
+          <p className="coordinate-hint">Možeš zalijepiti par „lat, lon” u polje Lat.</p>
+          <button type="button" className="button button-secondary location-button" onClick={useCurrentLocation} disabled={locating}>
+            {locating ? 'Dohvaćam lokaciju…' : 'Uzmi moju trenutnu lokaciju'}
+          </button>
+          {accuracy !== null && <p className="gps-accuracy">Točnost: ±{Math.round(accuracy)} m</p>}
+          {lat !== null && lon !== null && (
+            <div className="coordinate-preview" aria-label="Pregled unesene lokacije na karti">
+              <MapContainer
+                key={`${lat}-${lon}`}
+                center={[lat, lon]}
+                zoom={16}
+                zoomControl={false}
+                dragging={false}
+                scrollWheelZoom={false}
+                doubleClickZoom={false}
+                touchZoom={false}
+                boxZoom={false}
+                keyboard={false}
+                preferCanvas={true}
+              >
+                <TileLayer url={TILE_LAYERS.topo.url} attribution={TILE_LAYERS.topo.attribution} />
+                <CircleMarker center={[lat, lon]} radius={7} interactive={false} pathOptions={{ color: '#fff', weight: 2, fillColor: '#c85c45', fillOpacity: 1 }} />
+              </MapContainer>
+            </div>
+          )}
+          {nearbyName && (
+            <div className="nearby-warning" role="status">
+              Već postoji točka „{nearbyName}” unutar 15 m.
+              <label className="visit-checkbox">
+                <input type="checkbox" checked={confirmNearby} onChange={(event) => setConfirmNearby(event.target.checked)} />
+                <span>Svejedno spremi ovu točku</span>
+              </label>
+            </div>
+          )}
+          <label className="form-field"><span>Naziv točke *</span><input required maxLength={100} value={name} onChange={(event) => setName(event.target.value)} /></label>
+          <label className="form-field"><span>Kratki opis</span><textarea rows={2} maxLength={500} value={description} onChange={(event) => setDescription(event.target.value)} /></label>
+          {error && <p className="inline-error">{error}</p>}
+          <button className="button button-primary report-submit" disabled={saving || locating || (Boolean(nearbyName) && !confirmNearby)}>
+            {saving ? 'Spremanje…' : 'Spremi točku'}
+          </button>
+        </form>
+        {!isAdmin && (
+          <div className="admin-request-note">
+            Radiš s LiDAR-om i želiš uvoziti .gpx ili .txt datoteke?
+            <button type="button" onClick={onRequestAdmin}>Zatraži status Lovca</button>
+          </div>
+        )}
+      </section>
+    </div>
+  );
+}
+
+function AdminRequestModal({ userId, onClose }: { userId: string; onClose: () => void }) {
+  const [request, setRequest] = useState<AdminRequest | null>(null);
+  const [message, setMessage] = useState('');
+  const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [loadFailed, setLoadFailed] = useState(false);
+
+  const loadRequest = useCallback(async () => {
+    setLoadFailed(false);
+    if (!supabase) {
+      setError('Povezivanje sa Supabaseom nije konfigurirano.');
+      setLoadFailed(true);
+      setLoading(false);
+      return;
+    }
+    const { data, error: loadError } = await supabase
+      .from('admin_requests')
+      .select('id, user_id, message, status, created_at')
+      .eq('user_id', userId)
+      .order('created_at', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+    if (loadError) {
+      setError(`Zahtjev nije moguće učitati: ${loadError.message}`);
+      setLoadFailed(true);
+    } else {
+      setError('');
+      setRequest(data as AdminRequest | null);
+    }
+    setLoading(false);
+  }, [userId]);
+
+  useEffect(() => {
+    void loadRequest();
+  }, [loadRequest]);
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!supabase) {
+      setError('Povezivanje sa Supabaseom nije konfigurirano.');
+      return;
+    }
+    setBusy(true);
+    setError('');
+    const { error: insertError } = await supabase.from('admin_requests').insert({
+      user_id: userId,
+      message: message.trim(),
+    });
+    if (insertError) {
+      setError(`Zahtjev nije moguće poslati: ${insertError.message}`);
+      setBusy(false);
+      return;
+    }
+    await loadRequest();
+    setBusy(false);
+  }
+
+  const statusText = request?.status === 'pending'
+    ? 'Zahtjev je poslan i čeka pregled.'
+    : request?.status === 'rejected'
+      ? 'Zahtjev je odbijen.'
+      : 'Zahtjev je odobren.';
+
+  return (
+    <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
+      <section className="dialog-card" role="dialog" aria-modal="true" aria-labelledby="admin-request-title">
+        <button type="button" className="icon-button dialog-close" onClick={onClose} aria-label="Zatvori">×</button>
+        <span className="dialog-kicker">DODATNE MOGUĆNOSTI</span>
+        <h2 id="admin-request-title">Zatraži status Lovca</h2>
+        {loading ? <p className="muted-message">Provjera zahtjeva…</p> : request ? (
+          <p className="request-status">{statusText}</p>
+        ) : loadFailed ? (
+          <div><p className="inline-error">{error}</p><button className="button button-secondary dialog-submit" onClick={() => void loadRequest()}>Pokušaj ponovno</button></div>
+        ) : (
+          <form onSubmit={(event) => void submit(event)}>
+            <label className="form-field">
+              <span>Zašto tražiš pristup?</span>
+              <textarea required rows={4} maxLength={1000} value={message} onChange={(event) => setMessage(event.target.value)} placeholder="Npr. pregledavam LiDAR listove / imam GPX točke" />
+            </label>
+            {error && <p className="inline-error">{error}</p>}
+            <button className="button button-primary dialog-submit" disabled={busy}>{busy ? 'Slanje…' : 'Pošalji zahtjev'}</button>
+          </form>
+        )}
+        {error && request && <p className="inline-error">{error}</p>}
+      </section>
+    </div>
+  );
+}
+
+function AdminModal({
+  onClose,
+  onSelectSpot,
+  onRefresh,
+  createdBy,
+  spots,
+}: {
+  onClose: () => void;
+  onSelectSpot: (spot: Spot) => void;
+  onRefresh: () => Promise<void>;
+  createdBy: string;
+  spots: Spot[];
+}) {
+  const [unapproved, setUnapproved] = useState<Spot[]>([]);
+  const [recentVisits, setRecentVisits] = useState<Spot[]>([]);
+  const [adminRequests, setAdminRequests] = useState<AdminRequest[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [busyId, setBusyId] = useState<Spot['id'] | null>(null);
+  const [busyRequestId, setBusyRequestId] = useState<AdminRequest['id'] | null>(null);
+  const [importPoints, setImportPoints] = useState<ImportPoint[]>([]);
+  const [importError, setImportError] = useState('');
+  const [importing, setImporting] = useState(false);
+
+  const loadAdminData = useCallback(async () => {
+    if (!supabase) return;
+    setLoading(true);
+    const [pendingResult, recentResult, requestsResult] = await Promise.all([
+      supabase.from('spots_with_stats').select('*').eq('approved', false).order('name'),
+      supabase.from('spots_with_stats').select('*').eq('is_verified', false).gt('visit_count', 0).order('visit_count', { ascending: false }),
+      supabase.from('admin_requests').select('id, user_id, message, status, created_at, profiles(display_name)').eq('status', 'pending').order('created_at', { ascending: true }),
+    ]);
+    if (pendingResult.error || recentResult.error || requestsResult.error) {
+      setError(`Administratorski popis nije moguće učitati: ${pendingResult.error?.message ?? recentResult.error?.message ?? requestsResult.error?.message}`);
+    } else {
+      setError('');
+      setUnapproved((pendingResult.data ?? []) as Spot[]);
+      setRecentVisits((recentResult.data ?? []) as Spot[]);
+      setAdminRequests((requestsResult.data ?? []) as AdminRequest[]);
+    }
+    setLoading(false);
+  }, []);
+
+  useEffect(() => {
+    void loadAdminData();
+  }, [loadAdminData]);
+
+  async function moderateSpot(spot: Spot, action: 'approve' | 'delete') {
+    if (!supabase) return;
+    if (action === 'delete' && !window.confirm(`Želite li obrisati točku „${spot.name}”?`)) return;
+    setBusyId(spot.id);
+    const result = action === 'approve'
+      ? await supabase.from('spots').update({ approved: true }).eq('id', spot.id)
+      : await supabase.from('spots').delete().eq('id', spot.id);
+    if (result.error) {
+      setError(`Nije moguće ${action === 'approve' ? 'odobriti' : 'obrisati'} točku: ${result.error.message}`);
+    } else {
+      await Promise.all([loadAdminData(), onRefresh()]);
+    }
+    setBusyId(null);
+  }
+
+  async function moderateRequest(request: AdminRequest, status: 'approved' | 'rejected') {
+    if (!supabase) return;
+    setBusyRequestId(request.id);
+    const { error: updateError } = await supabase.from('admin_requests').update({ status }).eq('id', request.id);
+    if (updateError) {
+      setError(`Zahtjev nije moguće ${status === 'approved' ? 'odobriti' : 'odbiti'}: ${updateError.message}`);
+      setBusyRequestId(null);
+      return;
+    }
+    await loadAdminData();
+    setBusyRequestId(null);
+  }
+
+  async function parseImport(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+    setImportError('');
+    setImportPoints([]);
+    try {
+      const fileText = await file.text();
+      let rawPoints: Omit<ImportPoint, 'included' | 'nearbySpotName'>[] = [];
+      if (file.name.toLowerCase().endsWith('.gpx')) {
+        const documentXml = new DOMParser().parseFromString(fileText, 'application/xml');
+        if (documentXml.querySelector('parsererror')) throw new Error('GPX datoteka sadrži neispravan XML.');
+        rawPoints = Array.from(documentXml.getElementsByTagNameNS('*', 'wpt')).map((waypoint, index) => {
+          const latValue = Number(waypoint.getAttribute('lat'));
+          const lonValue = Number(waypoint.getAttribute('lon'));
+          if (!Number.isFinite(latValue) || !Number.isFinite(lonValue) || latValue < -90 || latValue > 90 || lonValue < -180 || lonValue > 180) {
+            throw new Error(`Neispravne koordinate GPX točke ${index + 1}.`);
+          }
+          const childText = (tag: string) => Array.from(waypoint.children).find((child) => child.localName === tag)?.textContent?.trim() ?? '';
+          const elevationText = childText('ele');
+          const elevation = elevationText ? Number(elevationText) : null;
+          if (elevationText && !Number.isFinite(elevation)) throw new Error(`Neispravna visina GPX točke ${index + 1}.`);
+          return {
+            name: childText('name') || `Uvezena točka ${index + 1}`,
+            lat: latValue,
+            lon: lonValue,
+            elevation,
+            description: childText('desc') || childText('cmt') || null,
+          };
+        });
+        if (rawPoints.length === 0) throw new Error('GPX datoteka ne sadrži nijednu <wpt> točku.');
+      } else if (file.name.toLowerCase().endsWith('.txt')) {
+        rawPoints = fileText.split(/\r?\n/).flatMap((line, index) => {
+          const trimmed = line.trim();
+          if (!trimmed) return [];
+          const matches = [...trimmed.matchAll(/[-+]?(?:\d+(?:[.,]\d*)?|[.,]\d+)(?:[eE][-+]?\d+)?/g)];
+          if (matches.length < 3) return [];
+          const last = matches.slice(-3);
+          const values = last.map((match) => Number(match[0].replace(',', '.')));
+          if (!values.every(Number.isFinite)) {
+            if (index === 0) return [];
+            throw new Error(`Neispravne koordinate u retku ${index + 1}.`);
+          }
+          const name = trimmed.slice(0, last[0].index).replace(/[,;\s]+$/, '').trim() || `Uvezena točka ${index + 1}`;
+          const [x, y, z] = values;
+          if (x < 250000 || x > 750000 || y < 4700000 || y > 5160000) {
+            throw new Error(`Koordinate X/Y u retku ${index + 1} izvan su očekivanog raspona za EPSG:3765. Vjerojatno nedostaje Global Shift.`);
+          }
+          const [lon, lat] = proj4(EPSG_3765, 'EPSG:4326', [x, y]);
+          if (!Number.isFinite(lat) || !Number.isFinite(lon) || lat < -90 || lat > 90 || lon < -180 || lon > 180) {
+            throw new Error(`Koordinate u retku ${index + 1} nisu valjane.`);
+          }
+          return [{ name, lat, lon, elevation: z, description: null }];
+        });
+        if (rawPoints.length === 0) throw new Error('Datoteka ne sadrži točke formata Name, X, Y, Z.');
+      } else {
+        throw new Error('Odaberi .txt ili .gpx datoteku.');
+      }
+      setImportPoints(rawPoints.map((point) => ({
+        ...point,
+        included: true,
+        nearbySpotName: nearbySpotName(point.lat, point.lon, spots),
+      })));
+    } catch (error) {
+      setImportError(error instanceof Error ? error.message : 'Datoteku nije moguće obraditi.');
+    }
+  }
+
+  async function saveImport() {
+    const selectedPoints = importPoints.filter((point) => point.included);
+    if (!supabase || selectedPoints.length === 0) return;
+    setImporting(true);
+    setImportError('');
+    const records = selectedPoints.map((point) => ({
+      name: point.name,
+      lat: point.lat,
+      lon: point.lon,
+      elevation: point.elevation,
+      description: point.description,
+      created_by: createdBy,
+      status: 'unexplored' as const,
+      is_verified: false,
+      approved: true,
+    }));
+    const { error: saveError } = await supabase.from('spots').insert(records);
+    if (saveError) {
+      setImportError(`Uvoz nije uspio: ${saveError.message}`);
+    } else {
+      setImportPoints([]);
+      await onRefresh();
+    }
+    setImporting(false);
+  }
+
+  return (
+    <div className="modal-backdrop admin-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
+      <section className="dialog-card admin-dialog" role="dialog" aria-modal="true" aria-labelledby="admin-title">
+        <div className="admin-dialog-heading">
+          <div><span className="dialog-kicker">ALATI LOVACA</span><h2 id="admin-title">Lovci</h2></div>
+          <button className="icon-button dialog-close" onClick={onClose} aria-label="Zatvori">×</button>
+        </div>
+        {loading ? <p className="muted-message">Učitavanje administrativnih popisa…</p> : error && <p className="inline-error">{error}</p>}
+        <div className="admin-lists">
+          <section className="admin-list-section">
+            <div className="section-title"><h3>Točke na čekanju</h3><span className="comment-count">{unapproved.length}</span></div>
+            {unapproved.length === 0 ? <p className="muted-message">Nema točaka za odobravanje.</p> : (
+              <div className="admin-spot-list">
+                {unapproved.map((spot) => (
+                  <article className="admin-list-item" key={spot.id}>
+                    <button className="admin-spot-name" onClick={() => onSelectSpot(spot)}><strong>{spot.name}</strong><span>{formatCoordinates(spot.lat)}, {formatCoordinates(spot.lon)}</span></button>
+                    <div className="admin-item-actions">
+                      <button disabled={busyId === spot.id} onClick={() => void moderateSpot(spot, 'approve')}>Odobri</button>
+                      <button className="danger-link" disabled={busyId === spot.id} onClick={() => void moderateSpot(spot, 'delete')}>Obriši</button>
+                    </div>
+                  </article>
+                ))}
+              </div>
+            )}
+          </section>
+          <section className="admin-list-section">
+            <div className="section-title"><h3>Nedavne neverificirane posjete</h3><span className="comment-count">{recentVisits.length}</span></div>
+            {recentVisits.length === 0 ? <p className="muted-message">Nema neverificiranih točaka s posjetima.</p> : (
+              <div className="admin-spot-list">
+                {recentVisits.map((spot) => (
+                  <button className="admin-recent-item" key={spot.id} onClick={() => onSelectSpot(spot)}>
+                    <strong>{spot.name}</strong><span>{spot.visit_count} posjeta · {spot.status === 'unexplored' ? 'Neistraženo' : STATUS_META[spot.status]?.label}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </section>
+          <section className="admin-list-section admin-requests-section">
+            <div className="section-title">
+              <h3>Zahtjevi za Lovce</h3>
+              {adminRequests.length > 0 && <span className="comment-count">{adminRequests.length}</span>}
+            </div>
+            {adminRequests.length === 0 ? <p className="muted-message">Nema zahtjeva na čekanju.</p> : (
+              <div className="admin-spot-list">
+                {adminRequests.map((request) => {
+                  const requesterProfile = Array.isArray(request.profiles) ? request.profiles[0] : request.profiles;
+                  return (
+                    <article className="admin-request-item" key={request.id}>
+                      <strong>{requesterProfile?.display_name || 'Tragač'}</strong>
+                      <p>{request.message}</p>
+                      <time>{new Date(request.created_at).toLocaleDateString('hr-HR')}</time>
+                      <div className="admin-item-actions">
+                        <button disabled={busyRequestId === request.id} onClick={() => void moderateRequest(request, 'approved')}>Odobri</button>
+                        <button className="danger-link" disabled={busyRequestId === request.id} onClick={() => void moderateRequest(request, 'rejected')}>Odbij</button>
+                      </div>
+                    </article>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+        </div>
+        <section className="admin-import-section">
+          <h3>Uvezi CloudCompare .txt ili .gpx</h3>
+          <p>.txt: Name, X, Y, Z u EPSG:3765. .gpx: GPX točke (&lt;wpt&gt;) s koordinatama, nazivom i opcionalnim opisom/visinom.</p>
+          <label className="photo-picker import-picker">
+            <input type="file" accept=".txt,.gpx" onChange={(event) => void parseImport(event)} />
+            Odaberi .txt ili .gpx datoteku
+          </label>
+          {importError && <p className="inline-error">{importError}</p>}
+          {importPoints.length > 0 && (
+            <>
+              <div className="import-table-wrap">
+                <table className="import-table">
+                  <thead><tr><th>Uvoz</th><th>Naziv</th><th>Lat</th><th>Lon</th><th>Visina</th><th>Opis / upozorenje</th></tr></thead>
+                  <tbody>{importPoints.map((point, index) => (
+                    <tr key={`${point.name}-${index}`} className={point.nearbySpotName ? 'import-row-nearby' : undefined}>
+                      <td><input type="checkbox" checked={point.included} aria-label={`Uključi ${point.name}`} onChange={(event) => setImportPoints((current) => current.map((item, itemIndex) => itemIndex === index ? { ...item, included: event.target.checked } : item))} /></td>
+                      <td>{point.name}</td><td>{point.lat.toFixed(5)}</td><td>{point.lon.toFixed(5)}</td><td>{point.elevation ?? '—'}</td>
+                      <td>{point.nearbySpotName ? `Unutar 15 m od „${point.nearbySpotName}”` : point.description ?? '—'}</td>
+                    </tr>
+                  ))}</tbody>
+                </table>
+              </div>
+              <button className="button button-primary report-submit" disabled={importing || !importPoints.some((point) => point.included)} onClick={() => void saveImport()}>
+                {importing ? 'Spremanje…' : `Spremi ${importPoints.filter((point) => point.included).length} točaka`}
+              </button>
+            </>
+          )}
+        </section>
+      </section>
+    </div>
+  );
+}
+
 function GuidePage() {
-  const sections = [
+  const fieldSteps = [
     {
       number: '01',
-      title: 'Preuzimanje DGU LiDAR snimki',
-      description: 'Pronađite i preuzmite dostupne LiDAR podatke Državne geodetske uprave za područje Medvednice.',
+      title: 'Odaberi lokaciju na karti',
+      description: <>Klikni na pin za koordinate, opis, status i dosadašnje komentare. Crveni pinovi su neistraženi kandidati.</>,
       icon: '⌖',
     },
     {
       number: '02',
-      title: 'Filtriranje u CloudCompareu',
-      description: 'Izdvojite Last Returns i primijenite CSF (Cloth Simulation Filter) za uklanjanje vegetacije.',
-      icon: '⌘',
+      title: 'Odi na teren',
+      description: <>Kopiraj koordinate u omiljenu navigacijsku aplikaciju (preporuka: <a href="https://mapy.com/" target="_blank" rel="noreferrer">Mapy.com</a> zbog planinarskih staza, izohipsi i offline karata).</>,
+      icon: '↗',
     },
     {
       number: '03',
-      title: 'Izvoz točaka',
-      description: 'Izvezite zanimljive koordinatne točke i zabilježite lokaciju, visinu te LiDAR ocjenu.',
-      icon: '↗',
+      title: 'Ostavi terenski izvještaj',
+      description: <>Otvori točku, označi <strong>„Bio/la sam na lokaciji”</strong>, odaberi nalaz (<em>Potvrđen boulder</em>, <em>Obećavajuće</em> ili <em>Nema ništa</em>) i priloži do 3 fotografije. Boja pina se odmah ažurira, a Lovac naknadno verificira status.</>,
+      icon: '✎',
+    },
+    {
+      number: '04',
+      title: 'Dodaj novu stijenu',
+      description: <>Ako u šumi pronađeš boulder koji nije na karti, klikni <strong>„Dodaj točku”</strong> i spremi lokaciju preko trenutnog GPS-a mobitela ili zalijepljenih koordinata.</>,
+      icon: '+',
+    },
+    {
+      number: '05',
+      title: 'Postani Lovac',
+      description: <>Ako želiš samostalno pregledavati LiDAR snimke i masovno uvoziti nove kandidate (<code>.txt</code> i <code>.gpx</code>), u korisničkom izborniku možeš poslati zahtjev za ulogu <strong>Lovca</strong>.</>,
+      icon: '★',
     },
   ];
 
   return (
     <main className="guide-page">
       <div className="guide-hero">
-        <span className="guide-kicker">TERENSKI PRIRUČNIK · VERZIJA 01</span>
-        <h1>Od LiDAR snimke<br />do stijene na terenu.</h1>
-        <p>Praktični vodič za pronalazak i provjeru potencijalnih boulder lokacija na Medvednici.</p>
+        <span className="guide-kicker">MEDVEDNICA BOULDER HUNT · TERENSKI PRIRUČNIK</span>
+        <h1>Od prvog traga<br />do stijene na terenu.</h1>
+        <p>Za sve koji vole istraživati. Odaberi svoj put, a ostalo ćemo skupa otkriti.</p>
         <div className="guide-doodle" aria-hidden="true">⌁</div>
       </div>
       <div className="guide-content">
-        <div className="guide-intro">
-          <span className="eyebrow">KAKO ISTRAŽIVATI</span>
-          <p>Svaka lokacija počinje tragom u podacima. Slijedite korake, a zatim zabilježite što ste pronašli.</p>
-        </div>
-        <div className="guide-cards">
-          {sections.map((section) => (
-            <article className="guide-card" key={section.number}>
-              <span className="guide-card-icon">{section.icon}</span>
-              <span className="guide-number">KORAK {section.number}</span>
-              <h2>{section.title}</h2>
-              <p>{section.description}</p>
-              <span className="coming-soon">VODIČ U PRIPREMI</span>
-            </article>
-          ))}
-        </div>
-        <p className="safety-note"><span>!</span> Istražujte odgovorno: poštujte privatni posjed, lokalne propise i prirodu.</p>
+        <nav className="guide-jump-nav" aria-label="Brzi prečaci u uputama">
+          <a href="#tragaci">Za Tragače <span>5 koraka</span></a>
+          <a href="#lovci">Za Lovce <span>LiDAR vodič</span></a>
+        </nav>
+
+        <section className="guide-section" id="tragaci" aria-labelledby="guide-trackers-title">
+          <div className="guide-section-heading">
+            <span className="guide-kicker">DIO 1 · ZA TRAGAČE</span>
+            <h2 id="guide-trackers-title">Kako koristiti kartu</h2>
+            <p>Svi prijavljeni korisnici po defaultu su <strong>Tragači</strong>. Cilj je istražiti označene lokacije na terenu i javiti ima li tamo stijene za penjanje.</p>
+          </div>
+          <ol className="guide-field-steps">
+            {fieldSteps.map((step) => (
+              <li className="guide-card" key={step.number}>
+                <span className="guide-card-icon" aria-hidden="true">{step.icon}</span>
+                <span className="guide-number">KORAK {step.number}</span>
+                <h3>{step.title}</h3>
+                <p>{step.description}</p>
+              </li>
+            ))}
+          </ol>
+          <p className="safety-note"><span>!</span> Istražuj odgovorno: poštuj privatni posjed, lokalne propise i prirodu.</p>
+        </section>
+
+        <section className="guide-section guide-hunter-section" id="lovci" aria-labelledby="guide-hunters-title">
+          <div className="guide-section-heading">
+            <span className="guide-kicker">DIO 2 · ZA LOVCE</span>
+            <h2 id="guide-hunters-title">Lov na stijene pomoću LiDAR-a</h2>
+            <p>Ovaj vodič objašnjava kako pomoću javnih LiDAR snimki pronaći potencijalne penjačke stijene pod šumom. Tehnika ima veliku preciznost (pronalazi bouldere visine svega par metara) i omogućuje uklanjanje raslinja kako bi ostao čist oblik reljefa. Svi alati i LiDAR podaci su besplatni (<strong>hvala DGU!</strong>). Ovdje je opisan jedan provjereni način rada u CloudCompareu — ako znaš bolje ili koristiš drugi softver, slobodno radi po svom.</p>
+          </div>
+
+          <div className="guide-accordion-list">
+            <details className="guide-step">
+              <summary><span className="guide-step-number">01</span><span>Odabir DGU listova <code>dof2</code> (mjerilo 1:2000)</span><span className="guide-step-chevron" aria-hidden="true">⌄</span></summary>
+              <div className="guide-step-content">
+                <p>LiDAR podaci izdaju se po listovima podjele karte u mjerilu <strong>1:2000 (<code>dof2</code>)</strong> — svaki list pokriva 1200 × 800 m. Oznake listova za svoje područje možeš pronaći na tri načina:</p>
+                <h4>Izravno na ovoj karti (najbrže)</h4>
+                <p>Na karti uključi sloj <strong>„DGU listovi (1:2000)”</strong>, približi željeno područje, klikni na kvadrate koji te zanimaju i preuzmi gotov <code>.txt</code> popis za DGU zahtjev.</p>
+                  <p className="guide-availability-note">Sloj možeš uključiti u kontrolama karte. Za pregled većeg područja ili praćenje pregledanih listova možeš koristiti i Mapshaper ili QGIS.</p>
+
+                <h4>Bez instalacije za praćenje pregledanih listova (Mapshaper + Google My Maps)</h4>
+                <ol>
+                  <li>Preuzmi mrežu listova sa <a href="https://geoportal.dgu.hr/services/atom/podjele_na_listove.zip" target="_blank" rel="noreferrer">stranice DGU-a</a> i raspakiraj <code>dof2.*</code> datoteke.</li>
+                  <li>Na <a href="https://mapshaper.org/" target="_blank" rel="noreferrer">mapshaper.org</a> odjednom uvuci svih 5 <code>dof2</code> datoteka (<code>.shp</code>, <code>.dbf</code>, <code>.prj</code>, <code>.shx</code>, <code>.cpg</code>) i klikni <strong>Import</strong>.</li>
+                  <li>U <strong>Console</strong> (gore desno) upiši <code>proj wgs84</code>, a zatim izreži svoje područje (jer Google My Maps prima do 2.000 poligona po sloju) naredbom <code>clip bbox=min_lon,min_lat,max_lon,max_lat</code>. Koordinate kuteva očitaš desnim klikom na Google Mapsu — prvo dužina, pa širina.</li>
+                  <li>Klikni <strong>Export → KML</strong> i uvezi datoteku na <a href="https://www.google.com/maps/d/" target="_blank" rel="noreferrer">Google My Maps</a>. Klikom na kvadrat vidiš oznaku lista, a stilom ili stupcem <em>Status</em> možeš bojati listove koje si već pregledao.</li>
+                </ol>
+
+                <h4>Klasični način na računalu (QGIS)</h4>
+                <ol>
+                  <li>Instaliraj <a href="https://qgis.org/download/" target="_blank" rel="noreferrer">QGIS</a> (preporuka: <em>Long Term Release</em>).</li>
+                  <li>Dodaj DGU topografsku podlogu: <em>Layer → Add Layer → Add WMS/WMTS Layer → New</em>, URL: <code>https://geoportal.dgu.hr/services/tk/wms</code>, klikni <em>Connect</em>, odaberi <strong>TK25</strong> i dodaj sloj.</li>
+                  <li>Učitaj mrežu listova: <em>Layer → Add Layer → Add Vector Layer</em> → <code>dof2.shp</code>.</li>
+                  <li>U <em>Layer Properties → Labels → Single Labels</em> postavi <code>Value = nomenclatu</code> (u <em>Symbology</em> možeš ostaviti samo obrub kvadrata). Zapiši željene oznake u <code>.txt</code> ili ih izvezi kao <code>.shp</code>.</li>
+                </ol>
+              </div>
+            </details>
+
+            <details className="guide-step">
+              <summary><span className="guide-step-number">02</span><span>Slanje zahtjeva DGU-u</span><span className="guide-step-chevron" aria-hidden="true">⌄</span></summary>
+              <div className="guide-step-content">
+                <ol>
+                  <li>Preuzmi obrazac za zahtjev na <a href="https://dgu.gov.hr/proizvodi-i-usluge/podnesite-zahtjev-91/91" target="_blank" rel="noreferrer">stranicama DGU-a</a>.</li>
+                  <li>Kod ispunjavanja odaberi:
+                    <ul>
+                      <li><strong>Vrsta podataka:</strong> Klasificirani izvorni podaci laserskog mjerenja (po listu)</li>
+                      <li><strong>Format:</strong> <strong>LAZ</strong> (komprimirani LAS — identični podaci bez gubitka, samo znatno manji za preuzimanje; CloudCompare otvara oba) ili <strong>LAS</strong></li>
+                      <li><strong>Prostorni obuhvat / mjerilo:</strong> podjela na listove u mjerilu <strong>1:2000 (<code>dof2</code>)</strong></li>
+                    </ul>
+                    Tablicu u obrascu ne treba popunjavati ako prilažeš <code>.txt</code> popis listova (ili <code>.shp</code>).
+                  </li>
+                  <li>Ispunjeni PDF obrazac i <code>.txt</code> popis listova (ili <code>.shp</code>) pošalji na <a href="mailto:izdavanje.podataka@dgu.hr"><code>izdavanje.podataka@dgu.hr</code></a>.</li>
+                </ol>
+              </div>
+            </details>
+
+            <details className="guide-step">
+              <summary><span className="guide-step-number">03</span><span>Priprema snimke u CloudCompareu</span><span className="guide-step-chevron" aria-hidden="true">⌄</span></summary>
+              <div className="guide-step-content">
+                <p>Preuzmi besplatni <a href="https://www.cloudcompare.org/release/" target="_blank" rel="noreferrer">CloudCompare</a>.</p>
+                <h4>Učitavanje</h4>
+                <p>Otvori <code>.laz</code> ili <code>.las</code> datoteku. Kad program ponudi <strong>Global Shift</strong>, <strong>obavezno ga prihvati</strong> — time se čuvaju točne geografske koordinate za izvoz, a 3D prikaz radi glatko.</p>
+                <h4>Uklanjanje raslinja (dva načina)</h4>
+                <ul>
+                  <li><strong>Brzi način (DGU klasifikacija):</strong> Označi oblak u <em>DB Tree</em>, u <em>Properties → Scalar Fields</em> postavi <code>Active = Classification</code>, zatim <em>Edit → Scalar fields → Filter by Value</em> od <strong>1 do 3</strong>. <em>Napomena: automatska klasifikacija ponekad strme bouldere svrstava u vegetaciju pa dio stijena može nestati.</em></li>
+                  <li><strong>Precizniji način — Zadnji odjeci (Last Returns):</strong> Zadržava sve zrake koje su prošle kroz krošnju do tla ili stijene:
+                    <ol>
+                      <li><em>Edit → Scalar fields → Arithmetic</em> → <code>SF 1 = Number Of Returns</code>, <code>Operation = minus (-)</code>, <code>SF 2 = Return Number</code> (ostavi <em>Update SF 1 directly</em> <strong>isključeno</strong>) → <strong>OK</strong>. Zadnji odjeci sada imaju vrijednost <strong>0</strong>.</li>
+                      <li><em>Edit → Scalar fields → Filter by Value</em> → <code>Min = 0</code>, <code>Max = 0</code> → <strong>Export</strong>.</li>
+                      <li>Sakrij izvorni oblak u <em>DB Tree</em>. Na novom oblaku uključi preglednije bojanje (<em>Edit → Colors → Height Ramp</em> po osi Z ili <em>Scalar Fields → Intensity</em>) i obavezno uključi sjenčanje <em>Display → Shaders &amp; filters → E.D.L.</em> kako bi rubovi stijena odmah iskočili.</li>
+                    </ol>
+                  </li>
+                </ul>
+
+                <h4>Podjela lista na manje komade (za sistematski pregled)</h4>
+                <ul>
+                  <li>Budući da je jedan list velik (1200 × 800 m) i lako je propustiti dio šume ili se izgubiti, podijeli očišćeni oblak u mrežu manjih kvadrata.</li>
+                  <li>Označi oblak i otvori <strong>Tools → Segmentation → Cross Section</strong>.</li>
+                  <li>Podesi širinu i duljinu okvira (npr. <code>200 × 200 m</code> ili <code>300 × 200 m</code>).</li>
+                  <li>Klikni <strong>Export multiple slices</strong> (ikona višestrukog rezanja), označi samo osi <strong>X</strong> i <strong>Y</strong> (Z ostavi isključen) i potvrdi.</li>
+                  <li>U <em>DB Tree</em> dobit ćeš mapu s pojedinačnim kvadratima koje možeš paliti i pregledavati redom jedan po jedan.</li>
+                </ul>
+                <h4>Naprednije metode</h4>
+                <p>Opisani postupak dovoljan je za pouzdano ručno traženje. Tko želi ići dalje, može eksperimentirati i s naprednijim tehnikama poput pretvaranja oblaka u 3D mesh, naprednog filtriranja reljefa u CloudCompareu, izrade karata nagiba (<em>Slope</em>) u QGIS-u ili poluautomatske detekcije kandidata.</p>
+              </div>
+            </details>
+
+            <details className="guide-step">
+              <summary><span className="guide-step-number">04</span><span>Označavanje i izvoz točaka s imenima</span><span className="guide-step-chevron" aria-hidden="true">⌄</span></summary>
+              <div className="guide-step-content">
+                <ol>
+                  <li>Pokreni alat <strong>Point list picking</strong> i klikom označavaj zanimljive stijene.</li>
+                  <li><strong>Dodavanje vlastitih imena (i bilješki) prije izvoza:</strong>
+                    <ul>
+                      <li>U samom prozoru <em>Point list picking</em> ne možeš tipkati nazive, ali možeš u <em>DB Tree</em> (lijevo): raširi popis označenih točaka, klikni na pojedinu oznaku (<code>Point #0</code>, <code>Point #1</code>...) i pritisni <kbd>F2</kbd> za preimenovanje.</li>
+                      <li>Klik na oznaku u stablu ističe tu točku u 3D prikazu pa uvijek znaš koju stijenu imenuješ.</li>
+                      <li><strong>Savjet:</strong> Stavi kratku ocjenu ili opis na početak naziva (npr. <code>1_4m_prevjes</code>, <code>2_visoka_ploca</code>, <code>3_mali_kamen</code>) — ti nazivi će se izravno prenijeti na kartu.</li>
+                      <li><strong>Nastavak drugi dan:</strong> Ako ne stigneš pregledati cijeli list odjednom, spremi projekt u CloudCompareov <code>.bin</code> format (čuva oznake i njihova imena, dok ih <code>.laz</code> ne pamti).</li>
+                    </ul>
+                  </li>
+                  <li>Kad završiš, u prozoru <em>Point list picking</em> obavezno označi <strong>Show global coordinates</strong> i izvezi točke kao <code>Name, X, Y, Z</code> u <code>.txt</code> datoteku.</li>
+                </ol>
+              </div>
+            </details>
+
+            <details className="guide-step">
+              <summary><span className="guide-step-number">05</span><span>Uvoz točaka na kartu</span><span className="guide-step-chevron" aria-hidden="true">⌄</span></summary>
+              <div className="guide-step-content">
+                <ol>
+                  <li><strong>Izravno na ovu stranicu (preporučeno za Lovce):</strong> Otvori <strong>Lovci → Uvoz</strong>, odaberi svoj <code>.txt</code> iz CloudComparea (ili <code>.gpx</code>) i potvrdi. Aplikacija automatski pretvara HTRS96/TM koordinate u GPS, provjerava duplikate i preuzima tvoja imena točaka.</li>
+                  <li><strong>Opcionalno — za vlastitu kartu u Mapy.com preko QGIS-a:</strong> Ako točke želiš imati i u osobnoj mapi na mobitelu, učitaj <code>.txt</code> u QGIS (<em>Add Delimited Text Layer</em>, <code>X, Y, Z</code> u projekciji <code>EPSG:3765</code>), izvezi sloj kao <code>.gpx</code> (u <code>WGS84</code>) i uvezi ga u mapu u aplikaciji Mapy.com.</li>
+                </ol>
+              </div>
+            </details>
+          </div>
+        </section>
+
+        <p className="guide-farewell">Sretna potraga! <span aria-hidden="true">✦</span></p>
       </div>
     </main>
   );
@@ -297,43 +1805,112 @@ export default function App() {
   const [tab, setTab] = useState<Tab>('map');
   const [spots, setSpots] = useState<Spot[]>([]);
   const [selectedSpot, setSelectedSpot] = useState<Spot | null>(null);
-  const [enabledStatuses, setEnabledStatuses] = useState<Set<SpotStatus>>(
-    () => new Set(Object.keys(STATUS_META) as SpotStatus[]),
-  );
+  const [enabledStatuses, setEnabledStatuses] = useState<Set<SpotStatus>>(() => new Set(Object.keys(STATUS_META) as SpotStatus[]));
+  const [authorFilter, setAuthorFilter] = useState('');
   const [baseMap, setBaseMap] = useState<BaseMap>('topo');
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState('');
+  const [sessionUser, setSessionUser] = useState<{ id: string; email?: string } | null>(null);
+  const [profile, setProfile] = useState<Profile | null>(null);
+  const [profileError, setProfileError] = useState('');
+  const [editingName, setEditingName] = useState(false);
+  const [displayNameInput, setDisplayNameInput] = useState('');
+  const [profileBusy, setProfileBusy] = useState(false);
+  const [showAuth, setShowAuth] = useState(false);
+  const [showAdmin, setShowAdmin] = useState(false);
+  const [addingSpot, setAddingSpot] = useState(false);
+  const [showAdminRequest, setShowAdminRequest] = useState(false);
+  const [lightboxUrl, setLightboxUrl] = useState('');
+  const [authLoading, setAuthLoading] = useState(true);
+  const [dof2Enabled, setDof2Enabled] = useState(false);
+  const [selectedDguNames, setSelectedDguNames] = useState<string[]>([]);
+  const [dguNotice, setDguNotice] = useState('');
+  const [dguCopyStatus, setDguCopyStatus] = useState('');
+
+  const refreshSpots = useCallback(async () => {
+    if (!supabase) return;
+    const { data, error } = await supabase.from('spots_with_stats').select('*').eq('approved', true);
+    if (error) {
+      setLoadError(`Lokacije se ne mogu učitati: ${error.message}`);
+      return;
+    }
+    setSpots((data ?? []) as Spot[]);
+    setLoadError('');
+    setSelectedSpot((current) => current ? ((data ?? []).find((spot) => spot.id === current.id) as Spot | undefined) ?? null : null);
+  }, []);
+
+  const loadProfile = useCallback(async (userId: string) => {
+    if (!supabase) return;
+    const { data, error } = await supabase
+      .from('profiles')
+      .select('id, display_name, is_admin')
+      .eq('id', userId)
+      .maybeSingle();
+    if (error) {
+      setProfileError(`Profil se ne može učitati: ${error.message}`);
+      setProfile(null);
+      return;
+    }
+    setProfileError('');
+    const nextProfile = (data as Profile | null) ?? { id: userId, display_name: null, is_admin: false };
+    setProfile(nextProfile);
+    setDisplayNameInput(nextProfile.display_name ?? '');
+  }, []);
+
+  useEffect(() => {
+    if (!supabase) {
+      setLoadError('Dodajte VITE_SUPABASE_URL i VITE_SUPABASE_ANON_KEY u .env.local kako biste učitali lokacije.');
+      setLoading(false);
+      setAuthLoading(false);
+      return;
+    }
+    let active = true;
+    void supabase.auth.getSession().then(({ data, error }) => {
+      if (error) setProfileError(`Sesiju nije moguće provjeriti: ${error.message}`);
+      if (!active) return;
+      const user = data.session?.user;
+      setSessionUser(user ? { id: user.id, email: user.email } : null);
+      if (user) void loadProfile(user.id);
+      setAuthLoading(false);
+    });
+    const { data: authListener } = supabase.auth.onAuthStateChange((_event, session) => {
+      const user = session?.user;
+      setSessionUser(user ? { id: user.id, email: user.email } : null);
+      if (!user) {
+        setProfile(null);
+        setEditingName(false);
+      }
+    });
+    return () => {
+      active = false;
+      authListener.subscription.unsubscribe();
+    };
+  }, [loadProfile]);
 
   useEffect(() => {
     let active = true;
-    async function loadSpots() {
-      if (!supabase) {
-        setLoadError('Dodajte VITE_SUPABASE_URL i VITE_SUPABASE_ANON_KEY u .env.local kako biste učitali lokacije.');
-        setLoading(false);
-        return;
-      }
-      const { data, error } = await supabase
-        .from('spots')
-        .select('id, name, lat, lon, elevation, status, lidar_rating, sheet_code, description');
+    async function initialLoad() {
+      if (!supabase) return;
+      const { data, error } = await supabase.from('spots_with_stats').select('*').eq('approved', true);
       if (!active) return;
-      if (error) {
-        setLoadError(`Lokacije se ne mogu učitati: ${error.message}`);
-      } else {
-        setSpots((data ?? []) as Spot[]);
-        setLoadError('');
-      }
+      if (error) setLoadError(`Lokacije se ne mogu učitati: ${error.message}`);
+      else setSpots((data ?? []) as Spot[]);
       setLoading(false);
     }
-    void loadSpots();
-    return () => {
-      active = false;
-    };
+    void initialLoad();
+    return () => { active = false; };
   }, []);
 
-  const visibleSpots = useMemo(
-    () => spots.filter((spot) => enabledStatuses.has(spot.status)),
-    [spots, enabledStatuses],
+  const authors = useMemo(
+    () => [...new Set(spots.map((spot) => spot.author_name).filter((name): name is string => Boolean(name)))].sort((a, b) => a.localeCompare(b, 'hr')),
+    [spots],
   );
+  const visibleSpots = useMemo(() => spots.filter((spot) => {
+    if (!enabledStatuses.has(spot.status)) return false;
+    if (authorFilter === '__admins__') return spot.author_is_admin === true;
+    if (authorFilter && spot.author_name !== authorFilter) return false;
+    return true;
+  }), [spots, enabledStatuses, authorFilter]);
 
   function toggleStatus(status: SpotStatus) {
     setEnabledStatuses((current) => {
@@ -344,112 +1921,216 @@ export default function App() {
     });
   }
 
+  function toggleDguSheet(name: string) {
+    setSelectedDguNames((current) => current.includes(name)
+      ? current.filter((selectedName) => selectedName !== name)
+      : [...current, name]);
+    setDguCopyStatus('');
+  }
+
+  function downloadDguList() {
+    if (selectedDguNames.length === 0) return;
+    const url = URL.createObjectURL(new Blob([`${selectedDguNames.join('\n')}\n`], { type: 'text/plain;charset=utf-8' }));
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = 'dgu_listovi.txt';
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  async function copyDguList() {
+    try {
+      await navigator.clipboard.writeText(selectedDguNames.join('\n'));
+      setDguCopyStatus('Oznake su kopirane.');
+    } catch {
+      setDguCopyStatus('Popis nije moguće kopirati iz ovog preglednika.');
+    }
+  }
+
+  async function saveDisplayName(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!supabase || !sessionUser || !displayNameInput.trim()) return;
+    setProfileBusy(true);
+    const { data: updatedProfile, error } = await supabase
+      .from('profiles')
+      .update({ display_name: displayNameInput.trim() })
+      .eq('id', sessionUser.id)
+      .select('id')
+      .maybeSingle();
+    if (error) setProfileError(`Nadimak nije moguće spremiti: ${error.message}`);
+    else if (!updatedProfile) setProfileError('Profilni redak ne postoji u tablici profiles. U Supabaseu treba omogućiti automatsko stvaranje profila za novog korisnika.');
+    else {
+      setProfile((current) => current ? { ...current, display_name: displayNameInput.trim() } : current);
+      setEditingName(false);
+      setProfileError('');
+    }
+    setProfileBusy(false);
+  }
+
+  async function signOut() {
+    if (!supabase) return;
+    const { error } = await supabase.auth.signOut();
+    if (error) setProfileError(`Odjava nije uspjela: ${error.message}`);
+  }
+
+  function selectAdminSpot(spot: Spot) {
+    setShowAdmin(false);
+    setTab('map');
+    setSelectedSpot(spot);
+  }
+
   return (
     <div className="app-shell">
       <header className="topbar">
         <a className="brand" href="#" onClick={(event) => { event.preventDefault(); setTab('map'); }}>
-          <span className="brand-mark" aria-hidden="true"><span /></span>
-          <span className="brand-name">MEDVEDNICA<span> / BOULDER ATLAS</span></span>
+          <span className="brand-mark" aria-hidden="true"><img src="/favicon.png" alt="" /></span>
+          <span className="brand-name">MEDVEDNICA<span> / BOULDER HUNT</span></span>
         </a>
         <nav className="main-nav" aria-label="Glavna navigacija">
-          <button className={tab === 'map' ? 'nav-tab active' : 'nav-tab'} onClick={() => setTab('map')}>
-            <span className="nav-icon">⌖</span> Karta
-          </button>
-          <button className={tab === 'guide' ? 'nav-tab active' : 'nav-tab'} onClick={() => setTab('guide')}>
-            <span className="nav-icon">☷</span> Upute
-          </button>
+          <button className={tab === 'map' ? 'nav-tab active' : 'nav-tab'} onClick={() => setTab('map')}><span className="nav-icon">⌖</span> Karta</button>
+          <button className={tab === 'guide' ? 'nav-tab active' : 'nav-tab'} onClick={() => setTab('guide')}><span className="nav-icon">☷</span> Upute</button>
+          {profile?.is_admin && <button className="nav-tab" onClick={() => setShowAdmin(true)}><span className="nav-icon">⚙</span> Lovci</button>}
         </nav>
-        <div className="topbar-note"><span className="live-dot" /> ISTRAŽUJ ODGOVORNO</div>
+        <div className="account-area">
+          {authLoading ? <span className="topbar-note">Učitavanje…</span> : sessionUser ? (
+            <>
+              {editingName ? (
+                <form className="nickname-form" onSubmit={(event) => void saveDisplayName(event)}>
+                  <input aria-label="Novi nadimak" value={displayNameInput} onChange={(event) => setDisplayNameInput(event.target.value)} placeholder="Nadimak" maxLength={60} required />
+                  <button type="submit" disabled={profileBusy}>Spremi</button>
+                  <button type="button" onClick={() => { setEditingName(false); setDisplayNameInput(profile?.display_name ?? ''); }}>×</button>
+                </form>
+              ) : (
+                <button className="account-name" onClick={() => setEditingName(true)} title="Uredi nadimak">{profile?.display_name || sessionUser.email || 'Tragač'} <span>✎</span></button>
+              )}
+              <span className={`account-role ${profile?.is_admin ? 'hunter' : ''}`}>{profile?.is_admin ? 'Lovac' : 'Tragač'}</span>
+              {profile?.is_admin !== true && <button className="account-button" onClick={() => setShowAdminRequest(true)}>Zatraži status Lovca</button>}
+              <button className="account-button" onClick={() => void signOut()}>Odjava</button>
+            </>
+          ) : (
+            <button className="account-button sign-in-button" onClick={() => setShowAuth(true)}>Prijava</button>
+          )}
+        </div>
       </header>
 
       {tab === 'map' ? (
         <main className="map-view">
-          <MapContainer
-            center={[45.895, 15.948]}
-            zoom={13}
-            zoomControl={false}
-            className="leaflet-map"
-            scrollWheelZoom
-          >
-            <TileLayer
-              key={baseMap}
-              url={TILE_LAYERS[baseMap].url}
-              attribution={TILE_LAYERS[baseMap].attribution}
-              maxZoom={19}
-            />
+          <MapContainer center={[45.895, 15.948]} zoom={13} zoomControl={false} className="leaflet-map" scrollWheelZoom preferCanvas={true}>
+            <TileLayer key={baseMap} url={TILE_LAYERS[baseMap].url} attribution={TILE_LAYERS[baseMap].attribution} maxZoom={19} />
             <MapResizer panelOpen={selectedSpot !== null} />
+            <DguSheetLayer
+              enabled={dof2Enabled}
+              selectedNames={selectedDguNames}
+              onToggleSelection={toggleDguSheet}
+              onNotice={setDguNotice}
+              onCopyStatus={setDguCopyStatus}
+            />
             {visibleSpots.map((spot) => {
               const status = STATUS_META[spot.status] ?? STATUS_META.unexplored;
+              const verification = verificationLabel(spot);
+              const provisional = spot.status !== 'unexplored' && !spot.is_verified;
               return (
                 <CircleMarker
                   key={spot.id}
                   center={[spot.lat, spot.lon]}
                   radius={selectedSpot?.id === spot.id ? 10 : 7}
                   pathOptions={{
-                    color: '#fffdf8',
-                    weight: selectedSpot?.id === spot.id ? 3 : 2,
+                    color: spot.is_verified ? '#ffffff' : provisional ? '#fffdf8' : '#f8f6ed',
+                    weight: spot.is_verified ? 3 : 2,
+                    dashArray: provisional ? '3 4' : undefined,
                     fillColor: status.color,
-                    fillOpacity: 0.95,
+                    fillOpacity: provisional ? 0.55 : 0.95,
                   }}
-                  eventHandlers={{ click: () => setSelectedSpot(spot) }}
+                  eventHandlers={{ click: () => { if (!addingSpot) setSelectedSpot(spot); } }}
                 >
-                  <title>{spot.name} — {status.label}</title>
+                  <Tooltip direction="top" offset={[0, -7]}>
+                    <span className="map-tooltip-status" style={{ color: status.color }}>{status.label}</span>
+                    {verification && <span className={`map-tooltip-verification ${spot.is_verified ? 'verified' : 'unverified'}`}>{verification}</span>}
+                    <span>{spot.name}</span>
+                    <span className="map-tooltip-count">{spot.visit_count} posjeta · {spot.photo_count} slika · {spot.comment_count} komentara</span>
+                  </Tooltip>
                 </CircleMarker>
               );
             })}
           </MapContainer>
-
-          <div className="map-heading">
-            <span className="eyebrow">ZAGREBAČKA GORA</span>
-            <h1>Medvednica</h1>
-            <p><span className="heading-pin">⌖</span> {visibleSpots.length} {visibleSpots.length === 1 ? 'označena lokacija' : 'označenih lokacija'}</p>
-          </div>
-
+          {dguNotice && <div className={`dgu-map-notice ${dguNotice.startsWith('DGU listove nije moguće') ? 'error' : ''}`} role="status">{dguNotice}</div>}
+          <div className="map-heading"><span className="eyebrow">ZAGREBAČKA GORA</span><h1>Medvednica</h1><p><span className="heading-pin">⌖</span> {visibleSpots.length} {visibleSpots.length === 1 ? 'označena lokacija' : 'označenih lokacija'}</p></div>
           <div className="map-controls">
             <div className="base-switcher" aria-label="Odabir podloge karte">
-              {(Object.keys(TILE_LAYERS) as BaseMap[]).map((layer) => (
-                <button
-                  key={layer}
-                  className={baseMap === layer ? 'base-option active' : 'base-option'}
-                  onClick={() => setBaseMap(layer)}
-                  aria-pressed={baseMap === layer}
-                >
-                  {TILE_LAYERS[layer].name}
-                </button>
-              ))}
+              {(Object.keys(TILE_LAYERS) as BaseMap[]).map((layer) => <button key={layer} className={baseMap === layer ? 'base-option active' : 'base-option'} onClick={() => setBaseMap(layer)} aria-pressed={baseMap === layer}>{TILE_LAYERS[layer].name}</button>)}
             </div>
             <div className="filter-card">
-              <div className="filter-heading">
-                <div><span className="filter-kicker">PRIKAZ NA KARTI</span><strong>Filtriraj lokacije</strong></div>
-                <span className="filter-count">{visibleSpots.length}</span>
-              </div>
+              <div className="filter-heading"><div><span className="filter-kicker">PRIKAZ NA KARTI</span><strong>Filtriraj lokacije</strong></div><span className="filter-count">{visibleSpots.length}</span></div>
               <div className="filter-options">
                 {(Object.keys(STATUS_META) as SpotStatus[]).map((status) => (
                   <label className="filter-option" key={status}>
-                    <input
-                      type="checkbox"
-                      checked={enabledStatuses.has(status)}
-                      onChange={() => toggleStatus(status)}
-                    />
-                    <span className="filter-indicator" style={{ '--status-color': STATUS_META[status].color } as React.CSSProperties} />
+                    <input type="checkbox" checked={enabledStatuses.has(status)} onChange={() => toggleStatus(status)} />
+                    <span className="filter-indicator" style={{ '--status-color': STATUS_META[status].color } as CSSProperties} />
                     <span>{STATUS_META[status].label}</span>
                   </label>
                 ))}
               </div>
+              <label className="dgu-layer-toggle">
+                <input type="checkbox" checked={dof2Enabled} onChange={(event) => {
+                  setDof2Enabled(event.target.checked);
+                  setDguCopyStatus('');
+                }} />
+                <span>DGU listovi (1:2000)</span>
+              </label>
+              <label className="author-filter"><span>Tragač</span>
+                <select value={authorFilter} onChange={(event) => setAuthorFilter(event.target.value)}>
+                  <option value="">Svi</option>
+                  <option value="__admins__">Samo Lovci</option>
+                  {authors.map((author) => <option value={author} key={author}>{author}</option>)}
+                </select>
+              </label>
             </div>
+            {sessionUser && <button className="add-spot-button" onClick={() => { setAddingSpot(true); setSelectedSpot(null); }}>+ Dodaj točku</button>}
           </div>
-
-          {(loading || loadError) && (
-            <div className={loadError ? 'map-message map-error' : 'map-message'}>
-              {loading ? <><span className="spinner" /> Učitavanje lokacija…</> : <><span>!</span> {loadError}</>}
+          {selectedDguNames.length > 0 && (
+            <div className="dgu-selection-bar" role="region" aria-label="Odabrani DGU listovi">
+              <strong>{selectedDguNames.length} {selectedDguNames.length === 1 ? 'list' : 'listova'} za DGU</strong>
+              <button type="button" onClick={downloadDguList}>Preuzmi .txt</button>
+              <button type="button" onClick={() => void copyDguList()}>Kopiraj sve</button>
+              <button type="button" className="dgu-clear-button" onClick={() => {
+                setSelectedDguNames([]);
+                setDguCopyStatus('');
+              }}>Očisti</button>
+              {dguCopyStatus && <span role="status">{dguCopyStatus}</span>}
             </div>
           )}
-
+          {(loading || loadError) && <div className={loadError ? 'map-message map-error' : 'map-message'}>{loading ? <><span className="spinner" /> Učitavanje lokacija…</> : <><span>!</span> {loadError}</>}</div>}
+          {profileError && <div className="profile-error-toast">{profileError}<button onClick={() => setProfileError('')} aria-label="Zatvori">×</button></div>}
           <div className="map-credit">PODACI O LOKACIJAMA · MEDVEDNICA</div>
-          {selectedSpot && <SpotDetails spot={selectedSpot} onClose={() => setSelectedSpot(null)} />}
+          {selectedSpot && <SpotDetails spot={selectedSpot} profile={profile} onClose={() => setSelectedSpot(null)} onRefresh={refreshSpots} onSpotUpdated={(updated) => setSelectedSpot(updated)} onImageOpen={setLightboxUrl} />}
         </main>
-      ) : (
-        <GuidePage />
+      ) : <GuidePage />}
+
+      {showAuth && <AuthModal
+        onClose={() => setShowAuth(false)}
+        onAuthenticated={async (userId, signupError) => {
+          setShowAuth(false);
+          await loadProfile(userId);
+          if (signupError) setProfileError(signupError);
+        }}
+      />}
+      {addingSpot && sessionUser && <AddSpotModal
+        userId={sessionUser.id}
+        spots={spots}
+        isAdmin={profile?.is_admin === true}
+        onClose={() => setAddingSpot(false)}
+        onRequestAdmin={() => { setAddingSpot(false); setShowAdminRequest(true); }}
+        onSaved={refreshSpots}
+      />}
+      {showAdminRequest && sessionUser && <AdminRequestModal userId={sessionUser.id} onClose={() => setShowAdminRequest(false)} />}
+      {showAdmin && profile?.is_admin && sessionUser && <AdminModal onClose={() => setShowAdmin(false)} onSelectSpot={selectAdminSpot} onRefresh={refreshSpots} createdBy={sessionUser.id} spots={spots} />}
+      {lightboxUrl && (
+        <div className="lightbox-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setLightboxUrl(''); }}>
+          <button className="lightbox-close" onClick={() => setLightboxUrl('')} aria-label="Zatvori sliku">×</button>
+          <img src={lightboxUrl} alt="Uvećana fotografija lokacije" />
+        </div>
       )}
     </div>
   );
