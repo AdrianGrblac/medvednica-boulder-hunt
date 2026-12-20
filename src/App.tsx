@@ -18,6 +18,7 @@ import { supabase } from './lib/supabase';
 
 type Tab = 'map' | 'guide';
 type BaseMap = 'topo' | 'street' | 'satellite';
+type AuthModalMode = 'login' | 'register' | 'forgot' | 'recovery' | 'recovery-done';
 type ReportPhoto = { file: File; preview: string };
 type DguSheet = { name: string; minX: number; minY: number; maxX: number; maxY: number };
 type ProjectedBounds = { minX: number; minY: number; maxX: number; maxY: number };
@@ -942,8 +943,15 @@ function SpotDetails({
   );
 }
 
-function authErrorMessage(message: string, code?: string, action: 'login' | 'register' = 'login') {
+function authErrorMessage(
+  message: string,
+  code?: string,
+  action: 'login' | 'register' | 'recovery' | 'recovery-email' = 'login',
+) {
   const detail = `${code ?? ''} ${message}`.toLowerCase();
+  if (detail.includes('over_email_send_rate_limit') || detail.includes('over_request_rate_limit') || detail.includes('rate limit')) {
+    return 'Previše zahtjeva. Pričekaj malo pa pokušaj ponovno.';
+  }
   if (detail.includes('invalid login credentials') || code === 'invalid_credentials') return 'Pogrešan email ili lozinka.';
   if (detail.includes('user already registered') || detail.includes('already been registered') || code === 'user_already_exists') {
     return 'Korisnik s tim emailom već postoji.';
@@ -952,6 +960,8 @@ function authErrorMessage(message: string, code?: string, action: 'login' | 'reg
     return 'Lozinka mora imati najmanje 6 znakova.';
   }
   if (detail.includes('invalid email') || code === 'email_address_invalid') return 'Email adresa nije valjana.';
+  if (action === 'recovery-email') return 'Poveznicu za oporavak nije moguće poslati. Pokušaj ponovno.';
+  if (action === 'recovery') return 'Lozinku nije moguće promijeniti. Zatraži novu poveznicu i pokušaj ponovno.';
   return action === 'register'
     ? 'Registracija nije uspjela. Provjeri podatke i pokušaj ponovno.'
     : 'Prijava nije uspjela. Provjeri podatke i pokušaj ponovno.';
@@ -960,22 +970,79 @@ function authErrorMessage(message: string, code?: string, action: 'login' | 'reg
 function AuthModal({
   onClose,
   onAuthenticated,
+  initialMode,
 }: {
   onClose: () => void;
   onAuthenticated: (userId: string, profileError?: string) => Promise<void>;
+  initialMode: 'login' | 'recovery';
 }) {
-  const [mode, setMode] = useState<'login' | 'register'>('login');
+  const [mode, setMode] = useState<AuthModalMode>(initialMode);
   const [displayName, setDisplayName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [message, setMessage] = useState('');
+  const [recoveredUserId, setRecoveredUserId] = useState('');
+
+  useEffect(() => {
+    if (initialMode === 'recovery') setMode('recovery');
+  }, [initialMode]);
+
+  function switchMode(nextMode: AuthModalMode) {
+    setMode(nextMode);
+    setError('');
+    setMessage('');
+  }
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!supabase) {
       setError('Povezivanje sa Supabaseom nije konfigurirano.');
+      return;
+    }
+    if (mode === 'forgot') {
+      setBusy(true);
+      setError('');
+      setMessage('');
+      const { error: recoveryError } = await supabase.auth.resetPasswordForEmail(email.trim(), {
+        redirectTo: window.location.origin,
+      });
+      if (recoveryError) {
+        setError(authErrorMessage(recoveryError.message, recoveryError.code, 'recovery-email'));
+      } else {
+        setMessage('Ako račun s tom adresom postoji, poslat ćemo poveznicu za postavljanje nove lozinke.');
+      }
+      setBusy(false);
+      return;
+    }
+    if (mode === 'recovery') {
+      if (password.length < 6) {
+        setError('Lozinka mora imati najmanje 6 znakova.');
+        return;
+      }
+      if (password !== confirmPassword) {
+        setError('Lozinke se ne podudaraju.');
+        return;
+      }
+      setBusy(true);
+      setError('');
+      const { data, error: recoveryError } = await supabase.auth.updateUser({ password });
+      if (recoveryError) {
+        setError(authErrorMessage(recoveryError.message, recoveryError.code, 'recovery'));
+        setBusy(false);
+      } else if (data.user) {
+        setRecoveredUserId(data.user.id);
+        setPassword('');
+        setConfirmPassword('');
+        setMessage('Lozinka je promijenjena.');
+        setMode('recovery-done');
+        setBusy(false);
+      } else {
+        setError('Lozinku nije moguće promijeniti. Zatraži novu poveznicu i pokušaj ponovno.');
+        setBusy(false);
+      }
       return;
     }
     if (mode === 'register' && !displayName.trim()) {
@@ -988,6 +1055,7 @@ function AuthModal({
     }
     setBusy(true);
     setError('');
+    setMessage('');
     if (mode === 'login') {
       const { data, error: authError } = await supabase.auth.signInWithPassword({
         email: email.trim(),
@@ -1043,42 +1111,60 @@ function AuthModal({
     await onAuthenticated(data.user.id);
   }
 
+  const title = mode === 'login' ? 'Prijava'
+    : mode === 'register' ? 'Registracija'
+      : mode === 'forgot' ? 'Zaboravljena lozinka'
+        : mode === 'recovery' ? 'Postavi novu lozinku'
+          : 'Lozinka promijenjena';
+
   return (
     <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
       <section className="dialog-card auth-dialog" role="dialog" aria-modal="true" aria-labelledby="auth-title">
         <button type="button" className="icon-button dialog-close" onClick={onClose} aria-label="Zatvori">×</button>
-        <span className="dialog-kicker">DOBRODOŠLI NA TEREN</span>
-        <h2 id="auth-title">{mode === 'login' ? 'Prijava' : 'Registracija'}</h2>
-        <div className="auth-mode-tabs" role="tablist" aria-label="Način autentifikacije">
-          <button type="button" role="tab" disabled={busy} aria-selected={mode === 'login'} className={mode === 'login' ? 'active' : ''} onClick={() => { setMode('login'); setError(''); }}>Prijava</button>
-          <button type="button" role="tab" disabled={busy} aria-selected={mode === 'register'} className={mode === 'register' ? 'active' : ''} onClick={() => { setMode('register'); setError(''); }}>Registracija</button>
-        </div>
-        <form onSubmit={(event) => void submit(event)}>
+        <span className="dialog-kicker">{mode === 'recovery' ? 'OPORAVAK RAČUNA' : 'DOBRODOŠLI NA TEREN'}</span>
+        <h2 id="auth-title">{title}</h2>
+        {(mode === 'login' || mode === 'register') && (
+          <div className="auth-mode-tabs" role="tablist" aria-label="Način autentifikacije">
+            <button type="button" role="tab" disabled={busy} aria-selected={mode === 'login'} className={mode === 'login' ? 'active' : ''} onClick={() => switchMode('login')}>Prijava</button>
+            <button type="button" role="tab" disabled={busy} aria-selected={mode === 'register'} className={mode === 'register' ? 'active' : ''} onClick={() => switchMode('register')}>Registracija</button>
+          </div>
+        )}
+        {mode === 'recovery-done' ? (
+          <>
+            <p className="auth-success" role="status">{message}</p>
+            <button className="button button-primary dialog-submit" disabled={!recoveredUserId} onClick={() => void onAuthenticated(recoveredUserId)}>Nastavi</button>
+          </>
+        ) : (
+          <form onSubmit={(event) => void submit(event)}>
           {mode === 'register' && (
             <label className="form-field">
               <span>Nadimak</span>
               <input autoComplete="nickname" required maxLength={60} value={displayName} onChange={(event) => { setDisplayName(event.target.value); setError(''); }} />
             </label>
           )}
-          <label className="form-field">
-            <span>Email</span>
-            <input type="email" autoComplete="email" required value={email} onChange={(event) => { setEmail(event.target.value); setError(''); }} placeholder="ime@primjer.hr" />
-          </label>
-          <label className="form-field">
-            <span>Lozinka</span>
-            <input
-              type="password"
-              autoComplete={mode === 'login' ? 'current-password' : 'new-password'}
-              minLength={mode === 'register' ? 6 : undefined}
-              required
-              value={password}
-              onInvalid={(event) => {
-                if (event.currentTarget.validity.tooShort) setError('Lozinka mora imati najmanje 6 znakova.');
-              }}
-              onChange={(event) => { setPassword(event.target.value); setError(''); }}
-            />
-          </label>
-          {mode === 'register' && (
+          {(mode === 'login' || mode === 'register' || mode === 'forgot') && (
+            <label className="form-field">
+              <span>Email</span>
+              <input type="email" autoComplete="email" required value={email} onChange={(event) => { setEmail(event.target.value); setError(''); }} placeholder="ime@primjer.hr" />
+            </label>
+          )}
+          {(mode === 'login' || mode === 'register' || mode === 'recovery') && (
+            <label className="form-field">
+              <span>{mode === 'recovery' ? 'Nova lozinka' : 'Lozinka'}</span>
+              <input
+                type="password"
+                autoComplete={mode === 'login' ? 'current-password' : 'new-password'}
+                minLength={mode === 'login' ? undefined : 6}
+                required
+                value={password}
+                onInvalid={(event) => {
+                  if (event.currentTarget.validity.tooShort) setError('Lozinka mora imati najmanje 6 znakova.');
+                }}
+                onChange={(event) => { setPassword(event.target.value); setError(''); }}
+              />
+            </label>
+          )}
+          {(mode === 'register' || mode === 'recovery') && (
             <label className="form-field">
               <span>Potvrdi lozinku</span>
               <input type="password" autoComplete="new-password" minLength={6} required value={confirmPassword} onInvalid={(event) => {
@@ -1086,11 +1172,23 @@ function AuthModal({
               }} onChange={(event) => { setConfirmPassword(event.target.value); setError(''); }} />
             </label>
           )}
-          {error && <p className="inline-error">{error}</p>}
+          {mode === 'login' && (
+            <button type="button" className="auth-text-button" onClick={() => switchMode('forgot')}>Zaboravljena lozinka?</button>
+          )}
+          {error && <p className="inline-error" role="alert">{error}</p>}
+          {message && <p className="auth-success" role="status">{message}</p>}
           <button className="button button-primary dialog-submit" disabled={busy}>
-            {busy ? 'Obrada…' : mode === 'login' ? 'Prijava' : 'Registracija'}
+            {busy ? 'Obrada…'
+              : mode === 'login' ? 'Prijava'
+                : mode === 'register' ? 'Registracija'
+                  : mode === 'forgot' ? 'Pošalji poveznicu'
+                    : 'Spremi novu lozinku'}
           </button>
+          {mode === 'forgot' && (
+            <button type="button" className="auth-text-button" onClick={() => switchMode('login')}>Natrag na prijavu</button>
+          )}
         </form>
+        )}
       </section>
     </div>
   );
@@ -1651,12 +1749,6 @@ function GuidePage() {
 
   return (
     <main className="guide-page">
-      <div className="guide-hero">
-        <span className="guide-kicker">MEDVEDNICA BOULDER HUNT · TERENSKI PRIRUČNIK</span>
-        <h1>Od prvog traga<br />do stijene na terenu.</h1>
-        <p>Za sve koji vole istraživati. Odaberi svoj put, a ostalo ćemo skupa otkriti.</p>
-        <div className="guide-doodle" aria-hidden="true">⌁</div>
-      </div>
       <div className="guide-content">
         <nav className="guide-jump-nav" aria-label="Brzi prečaci u uputama">
           <a href="#tragaci">Za Tragače <span>5 koraka</span></a>
@@ -1795,9 +1887,35 @@ function GuidePage() {
           </div>
         </section>
 
-        <p className="guide-farewell">Sretna potraga! <span aria-hidden="true">✦</span></p>
+        <p className="guide-farewell">Sretna potraga!</p>
       </div>
     </main>
+  );
+}
+
+function NavigationIcon({ name }: { name: 'map' | 'guide' | 'hunters' }) {
+  return (
+    <svg className="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      {name === 'map' && (
+        <>
+          <path d="m3 6 6-3 6 3 6-3v15l-6 3-6-3-6 3z" />
+          <path d="M9 3v15m6-12v15" />
+        </>
+      )}
+      {name === 'guide' && (
+        <>
+          <path d="M5 4h11a3 3 0 0 1 3 3v13H8a3 3 0 0 1-3-3V4z" />
+          <path d="M5 17a3 3 0 0 1 3-3h11M9 8h6m-6 3h6" />
+        </>
+      )}
+      {name === 'hunters' && (
+        <>
+          <circle cx="12" cy="12" r="8" />
+          <circle cx="12" cy="12" r="3" />
+          <path d="M12 2v3m0 14v3M2 12h3m14 0h3" />
+        </>
+      )}
+    </svg>
   );
 }
 
@@ -1817,6 +1935,7 @@ export default function App() {
   const [displayNameInput, setDisplayNameInput] = useState('');
   const [profileBusy, setProfileBusy] = useState(false);
   const [showAuth, setShowAuth] = useState(false);
+  const [passwordRecovery, setPasswordRecovery] = useState(false);
   const [showAdmin, setShowAdmin] = useState(false);
   const [addingSpot, setAddingSpot] = useState(false);
   const [showAdminRequest, setShowAdminRequest] = useState(false);
@@ -1873,12 +1992,18 @@ export default function App() {
       if (user) void loadProfile(user.id);
       setAuthLoading(false);
     });
-    const { data: authListener } = supabase.auth.onAuthStateChange((_event, session) => {
+    const { data: authListener } = supabase.auth.onAuthStateChange((event, session) => {
       const user = session?.user;
       setSessionUser(user ? { id: user.id, email: user.email } : null);
+      if (event === 'PASSWORD_RECOVERY' && user) {
+        setPasswordRecovery(true);
+        setShowAuth(true);
+        window.setTimeout(() => { void loadProfile(user.id); }, 0);
+      }
       if (!user) {
         setProfile(null);
         setEditingName(false);
+        setPasswordRecovery(false);
       }
     });
     return () => {
@@ -1989,9 +2114,9 @@ export default function App() {
           <span className="brand-name">MEDVEDNICA<span> / BOULDER HUNT</span></span>
         </a>
         <nav className="main-nav" aria-label="Glavna navigacija">
-          <button className={tab === 'map' ? 'nav-tab active' : 'nav-tab'} onClick={() => setTab('map')}><span className="nav-icon">⌖</span> Karta</button>
-          <button className={tab === 'guide' ? 'nav-tab active' : 'nav-tab'} onClick={() => setTab('guide')}><span className="nav-icon">☷</span> Upute</button>
-          {profile?.is_admin && <button className="nav-tab" onClick={() => setShowAdmin(true)}><span className="nav-icon">⚙</span> Lovci</button>}
+          <button className={tab === 'map' ? 'nav-tab active' : 'nav-tab'} onClick={() => setTab('map')}><NavigationIcon name="map" /> Karta</button>
+          <button className={tab === 'guide' ? 'nav-tab active' : 'nav-tab'} onClick={() => setTab('guide')}><NavigationIcon name="guide" /> Upute</button>
+          {profile?.is_admin && <button className="nav-tab" onClick={() => setShowAdmin(true)}><NavigationIcon name="hunters" /> Lovci</button>}
         </nav>
         <div className="account-area">
           {authLoading ? <span className="topbar-note">Učitavanje…</span> : sessionUser ? (
@@ -2116,9 +2241,11 @@ export default function App() {
       ) : <GuidePage />}
 
       {showAuth && <AuthModal
-        onClose={() => setShowAuth(false)}
+        initialMode={passwordRecovery ? 'recovery' : 'login'}
+        onClose={() => { setShowAuth(false); setPasswordRecovery(false); }}
         onAuthenticated={async (userId, signupError) => {
           setShowAuth(false);
+          setPasswordRecovery(false);
           await loadProfile(userId);
           if (signupError) setProfileError(signupError);
         }}

@@ -38,7 +38,7 @@ button { color: inherit; }
 .nav-tab { padding: 0 5px; background: none; border: 0; border-bottom: 2px solid transparent; color: #777e78; cursor: pointer; font-size: 13px; font-weight: 600; transition: color .18s, border-color .18s; }
 .nav-tab:hover, .nav-tab.active { color: #283e2e; }
 .nav-tab.active { border-bottom-color: #547a5d; }
-.nav-icon { font-size: 17px; margin-right: 7px; vertical-align: -1px; }
+.nav-icon { flex: 0 0 auto; width: 17px; height: 17px; margin-right: 7px; vertical-align: -4px; }
 .topbar-note { font: 9px var(--mono); color: #78837a; letter-spacing: .11em; }
 .live-dot { display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: #70a278; margin: 0 7px 1px 0; }
 .map-view { position: relative; height: calc(100dvh - 66px); min-height: 434px; overflow: hidden; background: #e5e6db; }
@@ -145,13 +145,8 @@ button { color: inherit; }
 .photo-grid img { width: 100%; height: 100%; object-fit: cover; }
 
 .guide-page { height: calc(100dvh - 66px); overflow: auto; scroll-behavior: smooth; background: #f7f6f1; }
-.guide-hero { position: relative; min-height: 246px; padding: 42px max(calc((100vw - 1040px)/2), 8vw) 38px; overflow: hidden; background: #21382a; color: #f7f5eb; }
-.guide-kicker { color: #b7c5ad; }
-.guide-hero h1 { margin: 15px 0 10px; font: 700 clamp(29px, 4vw, 43px)/1.14 var(--heading); letter-spacing: -.055em; }
-.guide-hero > p { position: relative; z-index: 1; max-width: 520px; margin: 0; color: #c9d0c6; font-size: 13px; line-height: 1.6; }
-.guide-doodle { position: absolute; right: max(calc((100vw - 1020px)/2), 8vw); top: 5px; color: rgba(211,221,202,.13); font: 250px/1 Georgia, serif; transform: rotate(-20deg); }
 .guide-content { max-width: 1040px; margin: 0 auto; padding: 32px 28px 50px; }
-.guide-jump-nav { position: sticky; top: 0; z-index: 5; display: flex; gap: 8px; margin: -4px 0 30px; padding: 9px 0; background: rgba(247,246,241,.96); backdrop-filter: blur(8px); }
+.guide-jump-nav { position: sticky; top: 0; z-index: 5; display: flex; gap: 8px; margin: 0 0 30px; padding: 9px 0; background: rgba(247,246,241,.96); backdrop-filter: blur(8px); }
 .guide-jump-nav a { display: inline-flex; align-items: center; gap: 9px; padding: 9px 12px; border: 1px solid #e0e4da; border-radius: 4px; background: #fbfaf6; color: #405b43; text-decoration: none; font-size: 11px; font-weight: 700; }
 .guide-jump-nav a:hover { border-color: #9eb29a; background: #f0f3ec; }
 .guide-jump-nav a span { color: #879286; font: 8px var(--mono); font-weight: 400; }
@@ -189,7 +184,6 @@ button { color: inherit; }
 .guide-availability-note { padding: 10px 12px; border-left: 3px solid #d6a65b; border-radius: 2px; background: #fbf3e5; color: #785d32; }
 .guide-step-content kbd { padding: 2px 6px; border: 1px solid #d7d9d0; border-radius: 3px; background: #f4f4ef; font: 10px var(--mono); }
 .guide-farewell { margin: 34px 0 0; color: #405c43; text-align: center; font: 700 22px var(--heading); }
-.guide-farewell span { color: #d09355; }
 
 @media (max-width: 760px) {
   .topbar { height: 59px; padding: 0 16px; }
@@ -210,17 +204,16 @@ button { color: inherit; }
   .filter-option { min-height: 25px; font-size: 10px; gap: 7px; }
   .filter-indicator { width: 12px; height: 12px; }
   .dgu-map-notice { top: 12px; max-width: min(360px, calc(100% - 24px)); font-size: 9px; }
-  .dgu-selection-bar { bottom: 12px; gap: 5px; padding: 7px; }
+  .dgu-selection-bar { bottom: calc(70px + env(safe-area-inset-bottom)); gap: 5px; padding: 7px; }
   .dgu-selection-bar strong { flex-basis: 100%; text-align: center; }
   .dgu-selection-bar button { padding: 6px; font-size: 8px; }
-  .map-credit { left: 13px; bottom: 10px; font-size: 7px; }
+  .map-credit { display: none; }
+  .add-spot-button { position: fixed; z-index: 650; bottom: calc(12px + env(safe-area-inset-bottom)); left: 50%; width: min(240px, calc(100vw - 32px)); min-height: 48px; transform: translateX(-50%); }
   .spot-panel { top: auto; left: 0; right: 0; bottom: 0; width: 100%; max-width: none; height: min(75dvh, 640px); border-radius: 12px 12px 0 0; animation: sheet-in .2s ease-out; }
   @keyframes sheet-in { from { opacity: .8; transform: translateY(18px); } to { opacity: 1; transform: translateY(0); } }
   .panel-grabber { display: block; width: 35px; height: 4px; margin: 8px auto 0; border-radius: 5px; background: #d7dad1; }
   .panel-scroll { height: calc(100% - 12px); padding: 15px 20px 24px; }
   .panel-heading h2 { font-size: 21px; }
-  .guide-hero { padding: 35px 24px 30px; min-height: 230px; }
-  .guide-doodle { right: 11px; top: 29px; font-size: 180px; }
   .guide-content { padding: 22px 18px 35px; }
   .guide-jump-nav { margin-bottom: 24px; }
   .guide-section { scroll-margin-top: 56px; margin-bottom: 34px; }
@@ -243,8 +236,6 @@ button { color: inherit; }
   .filter-option { font-size: 9px; }
   .dgu-layer-toggle { font-size: 9px; }
   .map-message { top: auto; bottom: 47px; font-size: 10px; }
-  .guide-hero { padding: 30px 18px 25px; }
-  .guide-hero h1 { font-size: 30px; }
   .guide-content { padding-right: 14px; padding-left: 14px; }
   .guide-jump-nav a { flex: 1; justify-content: center; gap: 5px; padding: 9px 7px; font-size: 10px; }
   .guide-jump-nav a span { font-size: 7px; }
@@ -336,6 +327,8 @@ button { color: inherit; }
 .auth-mode-tabs { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; margin: 14px 0 16px; padding: 4px; border-radius: 4px; background: #eff0e9; }
 .auth-mode-tabs button { padding: 8px; border: 0; border-radius: 3px; background: transparent; color: #718071; cursor: pointer; font-size: 10px; font-weight: 600; }
 .auth-mode-tabs button.active { background: #fbfaf6; color: #304b37; box-shadow: 0 1px 4px #2033281c; }
+.auth-text-button { display: block; width: fit-content; margin: 9px 0 0 auto; padding: 3px 0; border: 0; background: none; color: #486f4e; cursor: pointer; font-size: 10px; text-decoration: underline; text-underline-offset: 2px; }
+.auth-success { margin: 9px 0; padding: 9px 10px; border-radius: 3px; background: #eef2e9; color: #48644b; font-size: 10px; line-height: 1.5; }
 .admin-backdrop { z-index: 1100; }
 .admin-dialog { display: flex; flex-direction: column; width: min(780px, 100%); max-height: min(90dvh, 900px); padding: 24px; overflow: auto; }
 .admin-dialog-heading { display: flex; justify-content: space-between; position: relative; }
@@ -393,7 +386,7 @@ button { color: inherit; }
   .brand-mark { width: 32px; height: 32px; }
   .main-nav { gap: 5px; }
   .nav-tab { font-size: 9px; }
-  .nav-icon { display: none; }
+  .nav-icon { width: 13px; height: 13px; margin-right: 3px; }
   .account-name { max-width: 63px; }
   .account-role { display: none; }
   .account-button { padding: 5px 6px; }
