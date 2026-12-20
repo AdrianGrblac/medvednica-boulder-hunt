@@ -2056,37 +2056,44 @@ export default function App() {
             })}
           </MapContainer>
           {dguNotice && <div className={`dgu-map-notice ${dguNotice.startsWith('DGU listove nije moguće') ? 'error' : ''}`} role="status">{dguNotice}</div>}
-          <div className="map-heading"><span className="eyebrow">ZAGREBAČKA GORA</span><h1>Medvednica</h1><p><span className="heading-pin">⌖</span> {visibleSpots.length} {visibleSpots.length === 1 ? 'označena lokacija' : 'označenih lokacija'}</p></div>
           <div className="map-controls">
             <div className="base-switcher" aria-label="Odabir podloge karte">
               {(Object.keys(TILE_LAYERS) as BaseMap[]).map((layer) => <button key={layer} className={baseMap === layer ? 'base-option active' : 'base-option'} onClick={() => setBaseMap(layer)} aria-pressed={baseMap === layer}>{TILE_LAYERS[layer].name}</button>)}
             </div>
-            <div className="filter-card">
-              <div className="filter-heading"><div><span className="filter-kicker">PRIKAZ NA KARTI</span><strong>Filtriraj lokacije</strong></div><span className="filter-count">{visibleSpots.length}</span></div>
-              <div className="filter-options">
-                {(Object.keys(STATUS_META) as SpotStatus[]).map((status) => (
-                  <label className="filter-option" key={status}>
-                    <input type="checkbox" checked={enabledStatuses.has(status)} onChange={() => toggleStatus(status)} />
-                    <span className="filter-indicator" style={{ '--status-color': STATUS_META[status].color } as CSSProperties} />
-                    <span>{STATUS_META[status].label}</span>
-                  </label>
-                ))}
+            <details className="filter-card">
+              <summary className="filter-heading">
+                <span className="filter-title">Filtri</span>
+                <span className="filter-summary-meta">
+                  <span className="filter-count">{visibleSpots.length}</span>
+                  <span className="filter-chevron" aria-hidden="true">⌄</span>
+                </span>
+              </summary>
+              <div className="filter-body">
+                <div className="filter-options">
+                  {(Object.keys(STATUS_META) as SpotStatus[]).map((status) => (
+                    <label className="filter-option" key={status}>
+                      <input type="checkbox" checked={enabledStatuses.has(status)} onChange={() => toggleStatus(status)} />
+                      <span className="filter-indicator" style={{ '--status-color': STATUS_META[status].color } as CSSProperties} />
+                      <span>{STATUS_META[status].label}</span>
+                    </label>
+                  ))}
+                </div>
+                <label className="dgu-layer-toggle">
+                  <input type="checkbox" checked={dof2Enabled} onChange={(event) => {
+                    setDof2Enabled(event.target.checked);
+                    setDguCopyStatus('');
+                  }} />
+                  <span>DGU listovi (1:2000)</span>
+                </label>
+                <label className="author-filter"><span>Tragač</span>
+                  <select value={authorFilter} onChange={(event) => setAuthorFilter(event.target.value)}>
+                    <option value="">Svi</option>
+                    <option value="__admins__">Samo Lovci</option>
+                    {authors.map((author) => <option value={author} key={author}>{author}</option>)}
+                  </select>
+                </label>
               </div>
-              <label className="dgu-layer-toggle">
-                <input type="checkbox" checked={dof2Enabled} onChange={(event) => {
-                  setDof2Enabled(event.target.checked);
-                  setDguCopyStatus('');
-                }} />
-                <span>DGU listovi (1:2000)</span>
-              </label>
-              <label className="author-filter"><span>Tragač</span>
-                <select value={authorFilter} onChange={(event) => setAuthorFilter(event.target.value)}>
-                  <option value="">Svi</option>
-                  <option value="__admins__">Samo Lovci</option>
-                  {authors.map((author) => <option value={author} key={author}>{author}</option>)}
-                </select>
-              </label>
-            </div>
+            </details>
             {sessionUser && <button className="add-spot-button" onClick={() => { setAddingSpot(true); setSelectedSpot(null); }}>+ Dodaj točku</button>}
           </div>
           {selectedDguNames.length > 0 && (
