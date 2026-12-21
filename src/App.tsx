@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { ChangeEvent, CSSProperties, FormEvent } from 'react';
+import type { ChangeEvent, CSSProperties, FormEvent, ReactNode } from 'react';
 import imageCompression from 'browser-image-compression';
 import proj4 from 'proj4';
 import {
@@ -13,10 +13,10 @@ import {
   useMap,
 } from 'react-leaflet';
 import L, { type LatLngTuple, type Map as LeafletMap, type LeafletMouseEvent } from 'leaflet';
-import type { Profile, Spot, SpotComment, SpotStatus, VisitStatus } from './types';
+import type { ActivityLogEntry, Profile, Spot, SpotComment, SpotStatus, VisitStatus } from './types';
 import { supabase } from './lib/supabase';
 
-type Tab = 'map' | 'guide';
+type Tab = 'map' | 'guide' | 'activity';
 type BaseMap = 'topo' | 'street' | 'satellite';
 type AuthModalMode = 'login' | 'register' | 'forgot' | 'recovery' | 'recovery-done';
 type ReportPhoto = { file: File; preview: string };
@@ -350,6 +350,16 @@ function MapResizer({ panelOpen }: { panelOpen: boolean }) {
     const timer = window.setTimeout(() => map.invalidateSize(), 280);
     return () => window.clearTimeout(timer);
   }, [map, panelOpen]);
+  return null;
+}
+
+function MapFocusController({ spot, onFocused }: { spot: Spot | null; onFocused: () => void }) {
+  const map = useMap();
+  useEffect(() => {
+    if (!spot) return;
+    map.setView([spot.lat, spot.lon], Math.max(map.getZoom(), 16));
+    onFocused();
+  }, [map, spot, onFocused]);
   return null;
 }
 
@@ -1213,6 +1223,8 @@ function AddSpotModal({
   const [longitude, setLongitude] = useState('');
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
+  const [status, setStatus] = useState<SpotStatus>('unexplored');
+  const [verified, setVerified] = useState(true);
   const [accuracy, setAccuracy] = useState<number | null>(null);
   const [confirmNearby, setConfirmNearby] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -1276,8 +1288,8 @@ function AddSpotModal({
       lat,
       lon,
       description: description.trim() || null,
-      status: 'unexplored',
-      is_verified: false,
+      status,
+      is_verified: isAdmin && status !== 'unexplored' && verified,
       approved: true,
       created_by: userId,
     });
@@ -1343,6 +1355,18 @@ function AddSpotModal({
           )}
           <label className="form-field"><span>Naziv točke *</span><input required maxLength={100} value={name} onChange={(event) => setName(event.target.value)} /></label>
           <label className="form-field"><span>Kratki opis</span><textarea rows={2} maxLength={500} value={description} onChange={(event) => setDescription(event.target.value)} /></label>
+          <label className="form-field">
+            <span>Status lokacije</span>
+            <select value={status} onChange={(event) => setStatus(event.target.value as SpotStatus)}>
+              {Object.entries(STATUS_META).map(([value, meta]) => <option value={value} key={value}>{meta.label}</option>)}
+            </select>
+          </label>
+          {isAdmin && status !== 'unexplored' && (
+            <label className="visit-checkbox">
+              <input type="checkbox" checked={verified} onChange={(event) => setVerified(event.target.checked)} />
+              <span>Verificirano</span>
+            </label>
+          )}
           {error && <p className="inline-error">{error}</p>}
           <button className="button button-primary report-submit" disabled={saving || locating || (Boolean(nearbyName) && !confirmNearby)}>
             {saving ? 'Spremanje…' : 'Spremi točku'}
@@ -1470,6 +1494,10 @@ function AdminModal({
   const [busyId, setBusyId] = useState<Spot['id'] | null>(null);
   const [busyRequestId, setBusyRequestId] = useState<AdminRequest['id'] | null>(null);
   const [importPoints, setImportPoints] = useState<ImportPoint[]>([]);
+  const [importStatus, setImportStatus] = useState<SpotStatus>('unexplored');
+  const [importVerified, setImportVerified] = useState(true);
+  const [importDescription, setImportDescription] = useState('');
+  const [importProgress, setImportProgress] = useState<{ completed: number; total: number } | null>(null);
   const [importError, setImportError] = useState('');
   const [importing, setImporting] = useState(false);
 
@@ -1530,6 +1558,10 @@ function AdminModal({
     if (!file) return;
     setImportError('');
     setImportPoints([]);
+    setImportStatus('unexplored');
+    setImportVerified(true);
+    setImportDescription('');
+    setImportProgress(null);
     try {
       const fileText = await file.text();
       let rawPoints: Omit<ImportPoint, 'included' | 'nearbySpotName'>[] = [];
@@ -1559,18 +1591,26 @@ function AdminModal({
         rawPoints = fileText.split(/\r?\n/).flatMap((line, index) => {
           const trimmed = line.trim();
           if (!trimmed) return [];
-          const matches = [...trimmed.matchAll(/[-+]?(?:\d+(?:[.,]\d*)?|[.,]\d+)(?:[eE][-+]?\d+)?/g)];
-          if (matches.length < 3) return [];
-          const last = matches.slice(-3);
-          const values = last.map((match) => Number(match[0].replace(',', '.')));
-          if (!values.every(Number.isFinite)) {
-            if (index === 0) return [];
-            throw new Error(`Neispravne koordinate u retku ${index + 1}.`);
+          const separator = trimmed.includes(',')
+            ? ','
+            : trimmed.includes(';')
+              ? ';'
+              : trimmed.includes('\t')
+                ? '\t'
+                : ' ';
+          const columns = separator === ' ' ? trimmed.split(/\s+/) : trimmed.split(separator);
+          const coordinateColumns = columns.slice(-3);
+          const values = coordinateColumns.map((column) => Number.parseFloat(column.trim()));
+          if (values.length !== 3 || !values.every(Number.isFinite)) {
+            if (rawPoints.length === 0) return [];
+            const xValue = coordinateColumns.at(-3)?.trim() || 'nedostaje';
+            const yValue = coordinateColumns.at(-2)?.trim() || 'nedostaje';
+            throw new Error(`Neispravne koordinate u retku ${index + 1} (X: „${xValue}”, Y: „${yValue}”).`);
           }
-          const name = trimmed.slice(0, last[0].index).replace(/[,;\s]+$/, '').trim() || `Uvezena točka ${index + 1}`;
+          const name = columns.slice(0, -3).join(separator).trim() || `Točka ${index + 1}`;
           const [x, y, z] = values;
           if (x < 250000 || x > 750000 || y < 4700000 || y > 5160000) {
-            throw new Error(`Koordinate X/Y u retku ${index + 1} izvan su očekivanog raspona za EPSG:3765. Vjerojatno nedostaje Global Shift.`);
+            throw new Error(`Koordinate X/Y u retku ${index + 1} izvan su očekivanog raspona za EPSG:3765 (X: ${x}, Y: ${y}). Vjerojatno nedostaje Global Shift.`);
           }
           const [lon, lat] = proj4(EPSG_3765, 'EPSG:4326', [x, y]);
           if (!Number.isFinite(lat) || !Number.isFinite(lon) || lat < -90 || lat > 90 || lon < -180 || lon > 180) {
@@ -1602,20 +1642,40 @@ function AdminModal({
       lat: point.lat,
       lon: point.lon,
       elevation: point.elevation,
-      description: point.description,
+      description: point.description || importDescription.trim() || null,
       created_by: createdBy,
-      status: 'unexplored' as const,
-      is_verified: false,
+      status: importStatus,
+      is_verified: importStatus !== 'unexplored' && importVerified,
       approved: true,
     }));
-    const { error: saveError } = await supabase.from('spots').insert(records);
-    if (saveError) {
-      setImportError(`Uvoz nije uspio: ${saveError.message}`);
-    } else {
+    const batchSize = 75;
+    let completed = 0;
+    setImportProgress({ completed, total: records.length });
+    try {
+      for (let offset = 0; offset < records.length; offset += batchSize) {
+        const batch = records.slice(offset, offset + batchSize);
+        const { error: saveError } = await supabase.from('spots').insert(batch);
+        if (saveError) {
+          const imported = new Set(selectedPoints.slice(0, completed));
+          if (completed > 0) {
+            setImportPoints((current) => current.map((point) => imported.has(point) ? { ...point, included: false } : point));
+            setImportError(`Uvezeno ${completed} od ${records.length} točaka. Preostale su označene za nastavak. Pogreška: ${saveError.message}`);
+            await onRefresh();
+          } else {
+            setImportError(`Uvoz nije uspio: ${saveError.message}`);
+          }
+          return;
+        }
+        completed += batch.length;
+        setImportProgress({ completed, total: records.length });
+      }
       setImportPoints([]);
+      setImportError('');
       await onRefresh();
+    } finally {
+      setImporting(false);
+      setImportProgress(null);
     }
-    setImporting(false);
   }
 
   return (
@@ -1684,20 +1744,48 @@ function AdminModal({
           <h3>Uvezi CloudCompare .txt ili .gpx</h3>
           <p>.txt: Name, X, Y, Z u EPSG:3765. .gpx: GPX točke (&lt;wpt&gt;) s koordinatama, nazivom i opcionalnim opisom/visinom.</p>
           <label className="photo-picker import-picker">
-            <input type="file" accept=".txt,.gpx" onChange={(event) => void parseImport(event)} />
+            <input type="file" accept=".txt,.gpx" onChange={(event) => void parseImport(event)} disabled={importing} />
             Odaberi .txt ili .gpx datoteku
           </label>
           {importError && <p className="inline-error">{importError}</p>}
           {importPoints.length > 0 && (
             <>
+              <div className="import-settings">
+                <label className="form-field">
+                  <span>Početni status za sve uvezene točke</span>
+                  <select disabled={importing} value={importStatus} onChange={(event) => setImportStatus(event.target.value as SpotStatus)}>
+                    {Object.entries(STATUS_META).map(([value, meta]) => <option value={value} key={value}>{meta.label}</option>)}
+                  </select>
+                </label>
+                {importStatus !== 'unexplored' && (
+                  <label className="visit-checkbox">
+                    <input type="checkbox" disabled={importing} checked={importVerified} onChange={(event) => setImportVerified(event.target.checked)} />
+                    <span>Označi sve kao verificirano</span>
+                  </label>
+                )}
+                <label className="form-field">
+                  <span>Zajednička napomena / opis (opcionalno)</span>
+                  <textarea rows={2} maxLength={500} disabled={importing} value={importDescription} onChange={(event) => setImportDescription(event.target.value)} placeholder="Koristit će se samo ako točka nema vlastiti opis." />
+                </label>
+                <p className="import-summary" role="status">
+                  Uvoz: <strong>{importPoints.filter((point) => point.included).length}</strong> točaka ·
+                  {' '}{STATUS_META[importStatus].label} ·
+                  {' '}{importStatus !== 'unexplored' && importVerified ? 'verificirane' : 'neverificirane'}
+                </p>
+                {importProgress && (
+                  <p className="import-progress" role="status">
+                    Spremanje: {importProgress.completed} / {importProgress.total} točaka
+                  </p>
+                )}
+              </div>
               <div className="import-table-wrap">
                 <table className="import-table">
                   <thead><tr><th>Uvoz</th><th>Naziv</th><th>Lat</th><th>Lon</th><th>Visina</th><th>Opis / upozorenje</th></tr></thead>
                   <tbody>{importPoints.map((point, index) => (
                     <tr key={`${point.name}-${index}`} className={point.nearbySpotName ? 'import-row-nearby' : undefined}>
-                      <td><input type="checkbox" checked={point.included} aria-label={`Uključi ${point.name}`} onChange={(event) => setImportPoints((current) => current.map((item, itemIndex) => itemIndex === index ? { ...item, included: event.target.checked } : item))} /></td>
+                      <td><input type="checkbox" disabled={importing} checked={point.included} aria-label={`Uključi ${point.name}`} onChange={(event) => setImportPoints((current) => current.map((item, itemIndex) => itemIndex === index ? { ...item, included: event.target.checked } : item))} /></td>
                       <td>{point.name}</td><td>{point.lat.toFixed(5)}</td><td>{point.lon.toFixed(5)}</td><td>{point.elevation ?? '—'}</td>
-                      <td>{point.nearbySpotName ? `Unutar 15 m od „${point.nearbySpotName}”` : point.description ?? '—'}</td>
+                      <td>{point.nearbySpotName ? `Unutar 15 m od „${point.nearbySpotName}”` : point.description || importDescription.trim() || '—'}</td>
                     </tr>
                   ))}</tbody>
                 </table>
@@ -1710,6 +1798,346 @@ function AdminModal({
         </section>
       </section>
     </div>
+  );
+}
+
+type ActivityFilter = 'all' | 'spots' | 'reports' | 'status';
+type ActivityDisplayItem = { kind: 'entry'; entry: ActivityLogEntry } | { kind: 'batch'; entries: ActivityLogEntry[] };
+
+function activityPayload(entry: ActivityLogEntry) {
+  return entry.action === 'DELETE' ? entry.old_data : entry.new_data;
+}
+
+function activitySpotId(entry: ActivityLogEntry) {
+  if (entry.table_name === 'spots') return entry.record_id;
+  const payload = activityPayload(entry);
+  return payload?.spot_id === null || payload?.spot_id === undefined ? null : String(payload.spot_id);
+}
+
+function activitySpotName(entry: ActivityLogEntry, spots: Spot[]) {
+  const payload = activityPayload(entry);
+  if (entry.table_name === 'spots') return typeof payload?.name === 'string' ? payload.name : `Točka ${entry.record_id}`;
+  const spotId = activitySpotId(entry);
+  return spots.find((spot) => String(spot.id) === spotId)?.name ?? (spotId ? `Točka ${spotId}` : 'nepoznata točka');
+}
+
+function activityActor(entry: ActivityLogEntry) {
+  const name = entry.actor_name?.trim();
+  return entry.actor_id === null ? 'Sustav' : name && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(name) ? name : 'Tragač';
+}
+
+function activityTime(value: string) {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return 'Nepoznato vrijeme';
+  const now = new Date();
+  const time = date.toLocaleTimeString('hr-HR', { hour: '2-digit', minute: '2-digit' });
+  const elapsed = Math.max(0, now.getTime() - date.getTime());
+  if (elapsed < 60_000) return 'upravo';
+  if (elapsed < 60 * 60_000) return `prije ${Math.floor(elapsed / 60_000)} min`;
+  if (elapsed < 24 * 60 * 60_000 && date.toDateString() === now.toDateString()) {
+    return `danas u ${time}`;
+  }
+  const yesterday = new Date(now);
+  yesterday.setDate(now.getDate() - 1);
+  if (date.toDateString() === yesterday.toDateString()) return `jučer u ${time}`;
+  return `${date.toLocaleDateString('hr-HR')} u ${time}`;
+}
+
+function activityStatusLabel(value: unknown) {
+  if (typeof value !== 'string') return 'nepoznat status';
+  return STATUS_META[value as SpotStatus]?.label ?? value;
+}
+
+function groupActivity(entries: ActivityLogEntry[]): ActivityDisplayItem[] {
+  const groupedIds = new Set<string>();
+  const items: ActivityDisplayItem[] = [];
+
+  for (const entry of entries) {
+    if (groupedIds.has(entry.id)) continue;
+    if (entry.table_name === 'spots' && entry.action === 'INSERT' && entry.actor_id) {
+      const firstTimestamp = new Date(entry.created_at).getTime();
+      const matches = entries.filter((candidate) => {
+        const elapsed = firstTimestamp - new Date(candidate.created_at).getTime();
+        return candidate.table_name === 'spots'
+          && candidate.action === 'INSERT'
+          && candidate.actor_id === entry.actor_id
+          && elapsed >= 0
+          && elapsed <= 30_000
+          && !groupedIds.has(candidate.id);
+      });
+      if (matches.length > 3) {
+        matches.forEach((match) => groupedIds.add(match.id));
+        items.push({ kind: 'batch', entries: matches });
+        continue;
+      }
+    }
+    items.push({ kind: 'entry', entry });
+  }
+  return items;
+}
+
+function activityFieldLabel(field: string) {
+  const labels: Record<string, string> = {
+    name: 'Naziv',
+    lat: 'Širina',
+    lon: 'Dužina',
+    elevation: 'Nadmorska visina',
+    description: 'Opis',
+    status: 'Status',
+    is_verified: 'Verificirano',
+    approved: 'Odobreno',
+    lidar_rating: 'LiDAR ocjena',
+    sheet_code: 'DGU list',
+    body: 'Tekst',
+    is_visit: 'Terenski posjet',
+    suggested_status: 'Nalaz',
+    photo_urls: 'Fotografije',
+  };
+  return labels[field] ?? field;
+}
+
+function activityValue(field: string, value: unknown) {
+  if (value === null || value === undefined || value === '') return '—';
+  if (field === 'status') return activityStatusLabel(value);
+  if (field === 'suggested_status' && typeof value === 'string') {
+    return VISIT_STATUS_LABEL[value as VisitStatus] ?? value;
+  }
+  if (typeof value === 'boolean') return value ? 'Da' : 'Ne';
+  if (Array.isArray(value)) return `${value.length} stavki`;
+  if (typeof value === 'object') return JSON.stringify(value);
+  return String(value);
+}
+
+function ActivityPage({
+  isHunter,
+  spots,
+  onOpenSpot,
+  onRefreshSpots,
+}: {
+  isHunter: boolean;
+  spots: Spot[];
+  onOpenSpot: (spotId: string) => Promise<string | null>;
+  onRefreshSpots: () => Promise<void>;
+}) {
+  const [entries, setEntries] = useState<ActivityLogEntry[]>([]);
+  const [filter, setFilter] = useState<ActivityFilter>('all');
+  const [hasMore, setHasMore] = useState(true);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
+  const [detailsId, setDetailsId] = useState<string | null>(null);
+  const [revertTarget, setRevertTarget] = useState<ActivityLogEntry | null>(null);
+  const [reverting, setReverting] = useState(false);
+  const offsetRef = useRef(0);
+  const loadingRef = useRef(false);
+  const pageSize = 50;
+
+  async function loadPage(reset = false) {
+    if (loadingRef.current) return;
+    if (!supabase) {
+      setError('Povezivanje sa Supabaseom nije konfigurirano.');
+      return;
+    }
+    loadingRef.current = true;
+    setLoading(true);
+    setError('');
+    if (reset) {
+      offsetRef.current = 0;
+      setEntries([]);
+      setHasMore(true);
+    }
+    const from = reset ? 0 : offsetRef.current;
+    try {
+      const { data, error: loadError } = await supabase
+        .from('activity_log')
+        .select('id, created_at, actor_id, actor_name, table_name, record_id, action, old_data, new_data, reverted_at, reverted_by')
+        .order('created_at', { ascending: false })
+        .order('id', { ascending: false })
+        .range(from, from + pageSize - 1);
+      if (loadError) {
+        setError(`Aktivnost nije moguće učitati: ${loadError.message}`);
+      } else {
+        const page = (data ?? []) as ActivityLogEntry[];
+        setEntries((current) => reset ? page : [...current, ...page]);
+        offsetRef.current = from + page.length;
+        setHasMore(page.length === pageSize);
+      }
+    } catch (loadError) {
+      setError(`Aktivnost nije moguće učitati: ${loadError instanceof Error ? loadError.message : 'nepoznata pogreška'}`);
+    } finally {
+      loadingRef.current = false;
+      setLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    void loadPage(true);
+  }, []);
+
+  const filteredEntries = useMemo(() => entries.filter((entry) => {
+    if (filter === 'spots') return entry.table_name === 'spots' && entry.action === 'INSERT';
+    if (filter === 'reports') return entry.table_name === 'comments';
+    if (filter === 'status') return entry.table_name === 'spots'
+      && entry.action === 'UPDATE'
+      && entry.old_data?.status !== entry.new_data?.status;
+    return true;
+  }), [entries, filter]);
+  const displayItems = useMemo(() => groupActivity(filteredEntries), [filteredEntries]);
+
+  async function confirmRevert() {
+    if (!supabase || !revertTarget || !isHunter) return;
+    setReverting(true);
+    setError('');
+    try {
+      const { error: revertError } = await supabase.rpc('revert_activity_log', { p_log_id: revertTarget.id });
+      if (revertError) {
+        setError(`Promjenu nije moguće vratiti: ${revertError.message}`);
+        return;
+      }
+      setRevertTarget(null);
+      await Promise.all([loadPage(true), onRefreshSpots()]);
+    } catch (revertError) {
+      setError(`Promjenu nije moguće vratiti: ${revertError instanceof Error ? revertError.message : 'nepoznata pogreška'}`);
+    } finally {
+      setReverting(false);
+    }
+  }
+
+  function renderSpotLink(entry: ActivityLogEntry) {
+    const spotId = activitySpotId(entry);
+    const name = activitySpotName(entry, spots);
+    if (entry.table_name === 'spots' && entry.action === 'DELETE') return <strong>{name}</strong>;
+    return spotId
+      ? <button className="activity-spot-link" onClick={() => {
+        void onOpenSpot(spotId)
+          .then((openError) => { if (openError) setError(openError); })
+          .catch((openError: unknown) => setError(`Lokacije nije moguće otvoriti: ${openError instanceof Error ? openError.message : 'nepoznata pogreška'}`));
+      }}>{name}</button>
+      : <strong>{name}</strong>;
+  }
+
+  function renderEntry(entry: ActivityLogEntry) {
+    const actor = activityActor(entry);
+    const payload = activityPayload(entry);
+    const oldStatus = entry.old_data?.status;
+    const newStatus = entry.new_data?.status;
+    let message: ReactNode;
+    let icon = '↻';
+
+    if (entry.table_name === 'spots' && entry.action === 'INSERT') {
+      icon = '+';
+      message = <><strong>{actor}</strong> je dodao novu točku: {renderSpotLink(entry)}</>;
+    } else if (entry.table_name === 'spots' && entry.action === 'DELETE') {
+      icon = '×';
+      message = <><strong>{actor}</strong> je obrisao točku: {renderSpotLink(entry)}</>;
+    } else if (entry.table_name === 'spots' && entry.action === 'UPDATE' && oldStatus !== newStatus) {
+      icon = '↔';
+      message = <><strong>{actor}</strong> je promijenio status točke {renderSpotLink(entry)}: {activityStatusLabel(oldStatus)} → {activityStatusLabel(newStatus)}</>;
+    } else if (entry.table_name === 'spots') {
+      icon = '✎';
+      message = <><strong>{actor}</strong> je uredio točku: {renderSpotLink(entry)}</>;
+    } else if (entry.action === 'INSERT') {
+      const suggested = payload?.suggested_status;
+      const report = payload?.is_visit
+        ? `izvještaj (${typeof suggested === 'string' ? VISIT_STATUS_LABEL[suggested as VisitStatus] ?? suggested : 'nalaz nije naveden'})`
+        : 'bilješku';
+      message = <><strong>{actor}</strong> je dodao {report} za: {renderSpotLink(entry)}</>;
+    } else {
+      const verb = entry.action === 'DELETE' ? 'obrisao' : 'uredio';
+      message = <><strong>{actor}</strong> je {verb} izvještaj za: {renderSpotLink(entry)}</>;
+    }
+
+    const before = entry.old_data ?? {};
+    const after = entry.new_data ?? {};
+    const changedFields = [...new Set([...Object.keys(before), ...Object.keys(after)])]
+      .filter((field) => JSON.stringify(before[field]) !== JSON.stringify(after[field]));
+
+    return (
+      <article className="activity-entry" key={entry.id}>
+        <span className="activity-icon" aria-hidden="true">{icon}</span>
+        <div className="activity-entry-body">
+          <p className="activity-message">{message}</p>
+          <time>{activityTime(entry.created_at)}</time>
+          {entry.reverted_at && <span className="activity-reverted">Vraćeno</span>}
+          <div className="activity-actions">
+            {isHunter && (
+              <>
+                <button type="button" className="activity-action" onClick={() => setDetailsId(detailsId === entry.id ? null : entry.id)}>
+                  {detailsId === entry.id ? 'Sakrij detalje' : 'Detalji'}
+                </button>
+                {!entry.reverted_at && <button type="button" className="activity-action revert" onClick={() => setRevertTarget(entry)}>Vrati promjenu</button>}
+              </>
+            )}
+          </div>
+          {isHunter && detailsId === entry.id && (
+            <div className="activity-diff">
+              {changedFields.length === 0 ? <span>Nema dodatnih detalja.</span> : changedFields.map((field) => (
+                <div className="activity-diff-row" key={field}>
+                  <strong>{activityFieldLabel(field)}</strong>
+                  <span>{activityValue(field, before[field])} → {activityValue(field, after[field])}</span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </article>
+    );
+  }
+
+  return (
+    <main className="activity-page">
+      <div className="activity-content">
+        <div className="activity-heading">
+          <div><span className="guide-kicker">JAVNI DNEVNIK</span><h1>Aktivnost</h1></div>
+          <p>Promjene na lokacijama i terenski izvještaji.</p>
+        </div>
+        <div className="activity-filters" role="group" aria-label="Filtriraj aktivnost">
+          {([
+            ['all', 'Sve'],
+            ['spots', 'Nove točke'],
+            ['reports', 'Izvještaji'],
+            ['status', 'Izmjene statusa'],
+          ] as const).map(([value, label]) => (
+            <button type="button" key={value} className={filter === value ? 'active' : ''} aria-pressed={filter === value} onClick={() => setFilter(value)}>{label}</button>
+          ))}
+        </div>
+        {error && <p className="activity-error" role="alert">{error}</p>}
+        {loading && entries.length === 0 ? <p className="muted-message">Učitavanje aktivnosti…</p> : displayItems.length === 0 ? (
+          <div className="empty-comments"><span>↻</span><p>{entries.length ? 'Nema aktivnosti za odabrani filter.' : 'Još nema zabilježenih promjena.'}</p></div>
+        ) : (
+          <div className="activity-list">
+            {displayItems.map((item) => item.kind === 'entry' ? renderEntry(item.entry) : (
+              <article className="activity-batch" key={`batch-${item.entries[0].id}`}>
+                <div className="activity-batch-heading">
+                  <span className="activity-icon" aria-hidden="true">＋</span>
+                  <div><p><strong>{activityActor(item.entries[0])}</strong> je uvezao {item.entries.length} točaka</p><time>{activityTime(item.entries[0].created_at)}</time></div>
+                </div>
+                <details>
+                  <summary>Prikaži uvezene točke</summary>
+                  <div className="activity-batch-list">{item.entries.map((entry) => renderEntry(entry))}</div>
+                </details>
+              </article>
+            ))}
+          </div>
+        )}
+        {hasMore && (
+          <button type="button" className="activity-load-more" disabled={loading} onClick={() => void loadPage()}>
+            {loading ? 'Učitavanje…' : 'Učitaj starije'}
+          </button>
+        )}
+      </div>
+      {revertTarget && (
+        <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !reverting) setRevertTarget(null); }}>
+          <section className="dialog-card activity-confirm-dialog" role="dialog" aria-modal="true" aria-labelledby="activity-revert-title">
+            <h2 id="activity-revert-title">Vrati ovu promjenu?</h2>
+            <p className="dialog-description">Ova radnja će pokušati vratiti prethodno stanje zapisa. U dnevniku će ostati zabilježeno tko je izvršio povrat.</p>
+            <div className="activity-confirm-actions">
+              <button type="button" className="button button-secondary" disabled={reverting} onClick={() => setRevertTarget(null)}>Odustani</button>
+              <button type="button" className="button button-primary" disabled={reverting} onClick={() => void confirmRevert()}>{reverting ? 'Vraćanje…' : 'Vrati promjenu'}</button>
+            </div>
+          </section>
+        </div>
+      )}
+    </main>
   );
 }
 
@@ -1893,7 +2321,7 @@ function GuidePage() {
   );
 }
 
-function NavigationIcon({ name }: { name: 'map' | 'guide' | 'hunters' }) {
+function NavigationIcon({ name }: { name: 'map' | 'guide' | 'activity' | 'hunters' }) {
   return (
     <svg className="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
       {name === 'map' && (
@@ -1906,6 +2334,12 @@ function NavigationIcon({ name }: { name: 'map' | 'guide' | 'hunters' }) {
         <>
           <path d="M5 4h11a3 3 0 0 1 3 3v13H8a3 3 0 0 1-3-3V4z" />
           <path d="M5 17a3 3 0 0 1 3-3h11M9 8h6m-6 3h6" />
+        </>
+      )}
+      {name === 'activity' && (
+        <>
+          <path d="M3 12h4l2.2-6 4.1 12 2.2-6H21" />
+          <circle cx="12" cy="12" r="9" />
         </>
       )}
       {name === 'hunters' && (
@@ -1923,6 +2357,7 @@ export default function App() {
   const [tab, setTab] = useState<Tab>('map');
   const [spots, setSpots] = useState<Spot[]>([]);
   const [selectedSpot, setSelectedSpot] = useState<Spot | null>(null);
+  const [mapFocusSpot, setMapFocusSpot] = useState<Spot | null>(null);
   const [enabledStatuses, setEnabledStatuses] = useState<Set<SpotStatus>>(() => new Set(Object.keys(STATUS_META) as SpotStatus[]));
   const [selectedAuthors, setSelectedAuthors] = useState<Set<string>>(() => new Set());
   const [selectedLidarRatings, setSelectedLidarRatings] = useState<Set<string>>(() => new Set());
@@ -2131,6 +2566,30 @@ export default function App() {
     setSelectedSpot(spot);
   }
 
+  async function openActivitySpot(spotId: string): Promise<string | null> {
+    let spot = spots.find((item) => String(item.id) === spotId);
+    if (!spot && !supabase) return 'Povezivanje sa Supabaseom nije konfigurirano.';
+    if (!spot && supabase) {
+      const { data, error } = await supabase.from('spots_with_stats').select('*').eq('id', spotId).eq('approved', true).maybeSingle();
+      if (error) return `Lokaciju nije moguće učitati: ${error.message}`;
+      const fetchedSpot = (data as Spot | null) ?? undefined;
+      spot = fetchedSpot;
+      if (fetchedSpot) {
+        setSpots((current) => current.some((item) => String(item.id) === spotId) ? current : [...current, fetchedSpot]);
+      }
+    }
+    if (!spot) return 'Ova lokacija više nije dostupna ili je obrisana.';
+    setEnabledStatuses(new Set(Object.keys(STATUS_META) as SpotStatus[]));
+    setSelectedAuthors(new Set());
+    setSelectedLidarRatings(new Set());
+    setSelectedSpot(spot);
+    setMapFocusSpot(spot);
+    setTab('map');
+    return null;
+  }
+
+  const clearMapFocus = useCallback(() => setMapFocusSpot(null), []);
+
   return (
     <div className="app-shell">
       <header className="topbar">
@@ -2139,9 +2598,10 @@ export default function App() {
           <span className="brand-name">MEDVEDNICA<span> / BOULDER HUNT</span></span>
         </a>
         <nav className="main-nav" aria-label="Glavna navigacija">
-          <button className={tab === 'map' ? 'nav-tab active' : 'nav-tab'} onClick={() => setTab('map')}><NavigationIcon name="map" /> Karta</button>
-          <button className={tab === 'guide' ? 'nav-tab active' : 'nav-tab'} onClick={() => setTab('guide')}><NavigationIcon name="guide" /> Upute</button>
-          {profile?.is_admin && <button className="nav-tab" onClick={() => setShowAdmin(true)}><NavigationIcon name="hunters" /> Lovci</button>}
+          <button aria-label="Karta" className={tab === 'map' ? 'nav-tab active' : 'nav-tab'} onClick={() => setTab('map')}><NavigationIcon name="map" /><span className="nav-label">Karta</span></button>
+          <button aria-label="Upute" className={tab === 'guide' ? 'nav-tab active' : 'nav-tab'} onClick={() => setTab('guide')}><NavigationIcon name="guide" /><span className="nav-label">Upute</span></button>
+          <button aria-label="Aktivnost" className={tab === 'activity' ? 'nav-tab active' : 'nav-tab'} onClick={() => setTab('activity')}><NavigationIcon name="activity" /><span className="nav-label">Aktivnost</span></button>
+          {profile?.is_admin && <button aria-label="Lovci" className="nav-tab" onClick={() => setShowAdmin(true)}><NavigationIcon name="hunters" /><span className="nav-label">Lovci</span></button>}
         </nav>
         <div className="account-area">
           {authLoading ? <span className="topbar-note">Učitavanje…</span> : sessionUser ? (
@@ -2170,6 +2630,7 @@ export default function App() {
           <MapContainer center={[45.895, 15.948]} zoom={13} zoomControl={false} className="leaflet-map" scrollWheelZoom preferCanvas={true}>
             <TileLayer key={baseMap} url={TILE_LAYERS[baseMap].url} attribution={TILE_LAYERS[baseMap].attribution} maxZoom={19} />
             <MapResizer panelOpen={selectedSpot !== null} />
+            <MapFocusController spot={mapFocusSpot} onFocused={clearMapFocus} />
             <DguSheetLayer
               enabled={dof2Enabled}
               selectedNames={selectedDguNames}
@@ -2295,7 +2756,14 @@ export default function App() {
           <div className="map-credit">PODACI O LOKACIJAMA · MEDVEDNICA</div>
           {selectedSpot && <SpotDetails spot={selectedSpot} profile={profile} onClose={() => setSelectedSpot(null)} onRefresh={refreshSpots} onSpotUpdated={(updated) => setSelectedSpot(updated)} onImageOpen={setLightboxUrl} />}
         </main>
-      ) : <GuidePage />}
+      ) : tab === 'guide' ? <GuidePage /> : (
+        <ActivityPage
+          isHunter={profile?.is_admin === true}
+          spots={spots}
+          onOpenSpot={openActivitySpot}
+          onRefreshSpots={refreshSpots}
+        />
+      )}
 
       {showAuth && <AuthModal
         initialMode={passwordRecovery ? 'recovery' : 'login'}

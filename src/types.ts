@@ -38,3 +38,17 @@ export interface SpotComment {
   created_at: string | null;
   profiles?: { display_name: string | null } | { display_name: string | null }[] | null;
 }
+
+export interface ActivityLogEntry {
+  id: string;
+  created_at: string;
+  actor_id: string | null;
+  actor_name: string | null;
+  table_name: 'spots' | 'comments';
+  record_id: string;
+  action: 'INSERT' | 'UPDATE' | 'DELETE';
+  old_data: Record<string, unknown> | null;
+  new_data: Record<string, unknown> | null;
+  reverted_at: string | null;
+  reverted_by: string | null;
+}
