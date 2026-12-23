@@ -13,7 +13,7 @@ import {
   useMap,
 } from 'react-leaflet';
 import L, { type LatLngTuple, type Map as LeafletMap, type LeafletMouseEvent } from 'leaflet';
-import type { ActivityLogEntry, Profile, Spot, SpotComment, SpotStatus, VisitStatus } from './types';
+import type { ActivityLogEntry, CommunityPost, Profile, Spot, SpotComment, SpotStatus, VisitStatus } from './types';
 import { supabase } from './lib/supabase';
 
 type Tab = 'map' | 'guide' | 'activity';
@@ -1801,7 +1801,7 @@ function AdminModal({
   );
 }
 
-type ActivityFilter = 'all' | 'spots' | 'reports' | 'status';
+type ActivityFilter = 'all' | 'spots' | 'reports' | 'status' | 'posts';
 type ActivityDisplayItem = { kind: 'entry'; entry: ActivityLogEntry } | { kind: 'batch'; entries: ActivityLogEntry[] };
 
 function activityPayload(entry: ActivityLogEntry) {
@@ -1842,6 +1842,218 @@ function activityTime(value: string) {
   if (date.toDateString() === yesterday.toDateString()) return `jučer u ${time}`;
   return `${date.toLocaleDateString('hr-HR')} u ${time}`;
 }
+
+function CommunityPosts({
+  isHunter,
+  userId,
+  onRequestLogin,
+}: {
+  isHunter: boolean;
+  userId: string | null;
+  onRequestLogin: () => void;
+}) {
+  const [posts, setPosts] = useState<CommunityPost[]>([]);
+  const [repliesByPost, setRepliesByPost] = useState<Record<string, CommunityPost[]>>({});
+  const [draft, setDraft] = useState('');
+  const [replyDraft, setReplyDraft] = useState('');
+  const [replyingTo, setReplyingTo] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [hasMore, setHasMore] = useState(true);
+  const [error, setError] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+  const offsetRef = useRef(0);
+  const pageSize = 20;
+
+  async function loadReplies(parentPosts: CommunityPost[]) {
+    if (!supabase || parentPosts.length === 0) return;
+    const { data, error: loadError } = await supabase
+      .from('community_posts')
+      .select('id, created_at, author_id, author_name, parent_id, content')
+      .in('parent_id', parentPosts.map((post) => post.id))
+      .order('created_at', { ascending: true })
+      .order('id', { ascending: true });
+    if (loadError) throw loadError;
+    const grouped: Record<string, CommunityPost[]> = {};
+    for (const reply of (data ?? []) as CommunityPost[]) {
+      if (reply.parent_id) (grouped[reply.parent_id] ??= []).push(reply);
+    }
+    setRepliesByPost((current) => ({ ...current, ...grouped }));
+  }
+
+  async function loadPosts(reset = false) {
+    if (!supabase) {
+      setError('Povezivanje sa Supabaseom nije konfigurirano.');
+      return;
+    }
+    if (loading) return;
+    setLoading(true);
+    setError('');
+    if (reset) {
+      offsetRef.current = 0;
+      setPosts([]);
+      setRepliesByPost({});
+      setHasMore(true);
+    }
+    const from = reset ? 0 : offsetRef.current;
+    try {
+      const { data, error: loadError } = await supabase
+        .from('community_posts')
+        .select('id, created_at, author_id, author_name, parent_id, content')
+        .is('parent_id', null)
+        .order('created_at', { ascending: false })
+        .order('id', { ascending: false })
+        .range(from, from + pageSize - 1);
+      if (loadError) throw loadError;
+      const page = (data ?? []) as CommunityPost[];
+      await loadReplies(page);
+      setPosts((current) => reset ? page : [...current, ...page]);
+      offsetRef.current = from + page.length;
+      setHasMore(page.length === pageSize);
+    } catch (loadError) {
+      setError(`Objave nije moguće učitati: ${loadError instanceof Error ? loadError.message : 'nepoznata pogreška'}`);
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    void loadPosts(true);
+  }, []);
+
+  async function submitPost(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const content = draft.trim();
+    if (!supabase || !userId || !content || submitting) return;
+    setSubmitting(true);
+    setError('');
+    try {
+      const { error: insertError } = await supabase.from('community_posts').insert({ content });
+      if (insertError) throw insertError;
+      setDraft('');
+      await loadPosts(true);
+    } catch (submitError) {
+      setError(`Objavu nije moguće spremiti: ${submitError instanceof Error ? submitError.message : 'nepoznata pogreška'}`);
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  async function submitReply(event: FormEvent<HTMLFormElement>, parentId: string) {
+    event.preventDefault();
+    const content = replyDraft.trim();
+    if (!supabase || !userId || !content || submitting) return;
+    setSubmitting(true);
+    setError('');
+    try {
+      const { error: insertError } = await supabase.from('community_posts').insert({ content, parent_id: parentId });
+      if (insertError) throw insertError;
+      setReplyDraft('');
+      setReplyingTo(null);
+      await loadReplies(posts.filter((post) => post.id === parentId));
+    } catch (submitError) {
+      setError(`Odgovor nije moguće spremiti: ${submitError instanceof Error ? submitError.message : 'nepoznata pogreška'}`);
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  async function deletePost(post: CommunityPost) {
+    if (!supabase || (!isHunter && post.author_id !== userId) || !window.confirm('Želiš li obrisati ovu objavu?')) return;
+    setDeletingId(post.id);
+    setError('');
+    try {
+      const { error: deleteError } = await supabase.from('community_posts').delete().eq('id', post.id);
+      if (deleteError) throw deleteError;
+      await loadPosts(true);
+    } catch (deleteError) {
+      setError(`Objavu nije moguće obrisati: ${deleteError instanceof Error ? deleteError.message : 'nepoznata pogreška'}`);
+    } finally {
+      setDeletingId(null);
+    }
+  }
+
+  return (
+    <section className="community-posts" aria-label="Objave zajednice">
+      {userId ? (
+        <form className="community-compose" onSubmit={(event) => void submitPost(event)}>
+          <label className="community-compose-label" htmlFor="community-post-content">Nova objava</label>
+          <textarea
+            id="community-post-content"
+            value={draft}
+            onChange={(event) => setDraft(event.target.value)}
+            placeholder="Dogovor za teren, pitanje ili obavijest za ekipu..."
+            maxLength={1000}
+            rows={3}
+            required
+          />
+          <div className="community-compose-footer">
+            <span>{draft.length}/1000</span>
+            <button type="submit" className="button button-primary" disabled={submitting || !draft.trim()}>
+              {submitting ? 'Objavljivanje…' : 'Objavi'}
+            </button>
+          </div>
+        </form>
+      ) : (
+        <p className="community-signin-note">Želiš nešto napisati? <button type="button" onClick={onRequestLogin}>Prijavi se</button></p>
+      )}
+      {error && <p className="activity-error" role="alert">{error}</p>}
+      {loading && posts.length === 0 ? <p className="muted-message">Učitavanje objava…</p> : posts.length === 0 ? (
+        <div className="empty-comments"><span>✎</span><p>Još nema objava. Pokreni razgovor!</p></div>
+      ) : (
+        <div className="community-post-list">
+          {posts.map((post) => (
+            <article className="community-post" key={post.id}>
+              <div className="community-post-meta">
+                <strong>{post.author_name}</strong>
+                <time dateTime={post.created_at}>{activityTime(post.created_at)}</time>
+              </div>
+              <p className="community-post-content">{post.content}</p>
+              <div className="community-post-actions">
+                {userId && <button type="button" onClick={() => {
+                  setReplyingTo(replyingTo === post.id ? null : post.id);
+                  setReplyDraft('');
+                }}>{replyingTo === post.id ? 'Odustani' : 'Odgovori'}</button>}
+                {(isHunter || post.author_id === userId) && (
+                  <button type="button" className="community-delete" disabled={deletingId === post.id} onClick={() => void deletePost(post)}>
+                    {deletingId === post.id ? 'Brisanje…' : 'Obriši'}
+                  </button>
+                )}
+              </div>
+              {replyingTo === post.id && (
+                <form className="community-reply-form" onSubmit={(event) => void submitReply(event, post.id)}>
+                  <textarea value={replyDraft} onChange={(event) => setReplyDraft(event.target.value)} maxLength={1000} rows={2} placeholder="Napiši kratak odgovor..." required />
+                  <button type="submit" className="button button-primary" disabled={submitting || !replyDraft.trim()}>{submitting ? 'Slanje…' : 'Odgovori'}</button>
+                </form>
+              )}
+              {(repliesByPost[post.id] ?? []).length > 0 && (
+                <div className="community-replies">
+                  {(repliesByPost[post.id] ?? []).map((reply) => (
+                    <div className="community-reply" key={reply.id}>
+                      <div className="community-post-meta"><strong>{reply.author_name}</strong><time dateTime={reply.created_at}>{activityTime(reply.created_at)}</time></div>
+                      <p className="community-post-content">{reply.content}</p>
+                      {(isHunter || reply.author_id === userId) && (
+                        <button type="button" className="community-post-action community-delete" disabled={deletingId === reply.id} onClick={() => void deletePost(reply)}>
+                          {deletingId === reply.id ? 'Brisanje…' : 'Obriši'}
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </article>
+          ))}
+        </div>
+      )}
+      {hasMore && (
+        <button type="button" className="activity-load-more" disabled={loading} onClick={() => void loadPosts()}>
+          {loading ? 'Učitavanje…' : 'Učitaj starije'}
+        </button>
+      )}
+    </section>
+  );
+}
+
 
 function activityStatusLabel(value: unknown) {
   if (typeof value !== 'string') return 'nepoznat status';
@@ -1910,11 +2122,15 @@ function activityValue(field: string, value: unknown) {
 
 function ActivityPage({
   isHunter,
+  userId,
+  onRequestLogin,
   spots,
   onOpenSpot,
   onRefreshSpots,
 }: {
   isHunter: boolean;
+  userId: string | null;
+  onRequestLogin: () => void;
   spots: Spot[];
   onOpenSpot: (spotId: string) => Promise<string | null>;
   onRefreshSpots: () => Promise<void>;
@@ -2092,7 +2308,8 @@ function ActivityPage({
         </div>
         <div className="activity-filters" role="group" aria-label="Filtriraj aktivnost">
           {([
-            ['all', 'Sve'],
+            ['posts', 'Objave'],
+              ['all', 'Sve'],
             ['spots', 'Nove točke'],
             ['reports', 'Izvještaji'],
             ['status', 'Izmjene statusa'],
@@ -2100,6 +2317,10 @@ function ActivityPage({
             <button type="button" key={value} className={filter === value ? 'active' : ''} aria-pressed={filter === value} onClick={() => setFilter(value)}>{label}</button>
           ))}
         </div>
+        {filter === 'posts' ? (
+          <CommunityPosts isHunter={isHunter} userId={userId} onRequestLogin={onRequestLogin} />
+        ) : (
+          <>
         {error && <p className="activity-error" role="alert">{error}</p>}
         {loading && entries.length === 0 ? <p className="muted-message">Učitavanje aktivnosti…</p> : displayItems.length === 0 ? (
           <div className="empty-comments"><span>↻</span><p>{entries.length ? 'Nema aktivnosti za odabrani filter.' : 'Još nema zabilježenih promjena.'}</p></div>
@@ -2123,6 +2344,8 @@ function ActivityPage({
           <button type="button" className="activity-load-more" disabled={loading} onClick={() => void loadPage()}>
             {loading ? 'Učitavanje…' : 'Učitaj starije'}
           </button>
+        )}
+          </>
         )}
       </div>
       {revertTarget && (
@@ -2759,6 +2982,8 @@ export default function App() {
       ) : tab === 'guide' ? <GuidePage /> : (
         <ActivityPage
           isHunter={profile?.is_admin === true}
+          userId={sessionUser?.id ?? null}
+          onRequestLogin={() => setShowAuth(true)}
           spots={spots}
           onOpenSpot={openActivitySpot}
           onRefreshSpots={refreshSpots}

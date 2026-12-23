@@ -52,3 +52,12 @@ export interface ActivityLogEntry {
   reverted_at: string | null;
   reverted_by: string | null;
 }
+
+export interface CommunityPost {
+  id: string;
+  created_at: string;
+  author_id: string;
+  author_name: string;
+  parent_id: string | null;
+  content: string;
+}
