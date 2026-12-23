@@ -61,3 +61,11 @@ export interface CommunityPost {
   parent_id: string | null;
   content: string;
 }
+
+export interface ExplorerLeaderboardEntry {
+  user_id: string;
+  display_name: string;
+  unique_locations_count: number;
+  total_reports_count: number;
+  confirmed_found_count: number;
+}

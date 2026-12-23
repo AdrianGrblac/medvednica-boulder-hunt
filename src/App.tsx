@@ -13,7 +13,7 @@ import {
   useMap,
 } from 'react-leaflet';
 import L, { type LatLngTuple, type Map as LeafletMap, type LeafletMouseEvent } from 'leaflet';
-import type { ActivityLogEntry, CommunityPost, Profile, Spot, SpotComment, SpotStatus, VisitStatus } from './types';
+import type { ActivityLogEntry, CommunityPost, ExplorerLeaderboardEntry, Profile, Spot, SpotComment, SpotStatus, VisitStatus } from './types';
 import { supabase } from './lib/supabase';
 
 type Tab = 'map' | 'guide' | 'activity';
@@ -389,7 +389,7 @@ function parseCoordinate(value: string, min: number, max: number) {
   return Number.isFinite(coordinate) && coordinate >= min && coordinate <= max ? coordinate : null;
 }
 
-function getPhotoUrls(value: SpotComment['photo_urls']): string[] {
+function getPhotoUrls(value: unknown): string[] {
   if (Array.isArray(value)) return value.filter((url) => typeof url === 'string');
   if (typeof value !== 'string' || value.trim() === '') return [];
   try {
@@ -404,6 +404,55 @@ function getPhotoUrls(value: SpotComment['photo_urls']): string[] {
 function profileName(profile: SpotComment['profiles']) {
   if (Array.isArray(profile)) return profile[0]?.display_name;
   return profile?.display_name;
+}
+
+function displayableName(name: string | null | undefined) {
+  const trimmed = name?.trim();
+  return trimmed && !/[^\s@]+@[^\s@]+\.[^\s@]+/.test(trimmed) ? trimmed : null;
+}
+
+function addedByLabel(spot: Spot) {
+  return `Dodao/la: ${displayableName(spot.author_name) ?? 'Nepoznato'}`;
+}
+
+function reviewerLabel(spot: Spot, reviewers: string[] | undefined) {
+  if (spot.status === 'unexplored') return null;
+  const uniqueReviewers = [...new Set((reviewers ?? []).map(displayableName).filter((name): name is string => name !== null))];
+  if (uniqueReviewers.length === 0) {
+    const fallbackName = displayableName(spot.author_name);
+    return fallbackName ? `Pregledao/la: ${fallbackName}` : null;
+  }
+  if (uniqueReviewers.length === 1) return `Pregledao/la: ${uniqueReviewers[0]}`;
+  const names = uniqueReviewers.length > 3
+    ? `${uniqueReviewers.slice(0, 2).join(', ')} i još ${uniqueReviewers.length - 2}`
+    : uniqueReviewers.join(', ');
+  return `Pregledali: ${names}`;
+}
+
+async function loadVisitReviewers(): Promise<Record<string, string[]>> {
+  if (!supabase) return {};
+  const reviewersBySpot = new Map<string, Set<string>>();
+  const pageSize = 1000;
+  for (let offset = 0; ; offset += pageSize) {
+    const { data, error } = await supabase
+      .from('comments')
+      .select('spot_id, profiles(display_name)')
+      .eq('is_visit', true)
+      .order('created_at', { ascending: true })
+      .range(offset, offset + pageSize - 1);
+    if (error) throw new Error(`Terenske izvještaje nije moguće učitati: ${error.message}`);
+    const reports = data ?? [];
+    for (const report of reports) {
+      const name = displayableName(profileName(report.profiles));
+      if (!name) continue;
+      const spotId = String(report.spot_id);
+      const authors = reviewersBySpot.get(spotId) ?? new Set<string>();
+      authors.add(name);
+      reviewersBySpot.set(spotId, authors);
+    }
+    if (reports.length < pageSize) break;
+  }
+  return Object.fromEntries([...reviewersBySpot].map(([spotId, names]) => [spotId, [...names]]));
 }
 
 function escapeXml(value: string) {
@@ -444,6 +493,7 @@ function verificationLabel(spot: Spot) {
 function SpotDetails({
   spot,
   profile,
+  reviewersBySpot,
   onClose,
   onRefresh,
   onSpotUpdated,
@@ -451,6 +501,7 @@ function SpotDetails({
 }: {
   spot: Spot;
   profile: Profile | null;
+  reviewersBySpot: Record<string, string[]>;
   onClose: () => void;
   onRefresh: () => Promise<void>;
   onSpotUpdated: (spot: Spot) => void;
@@ -527,6 +578,7 @@ function SpotDetails({
 
   const status = STATUS_META[spot.status] ?? STATUS_META.unexplored;
   const verification = verificationLabel(spot);
+  const reviewer = reviewerLabel(spot, reviewersBySpot[String(spot.id)]);
   const mapyUrl = `https://mapy.com/turisticka?source=coor&id=${spot.lon}%2C${spot.lat}&x=${spot.lon}&y=${spot.lat}&z=16`;
 
   async function handlePhotoChange(event: ChangeEvent<HTMLInputElement>) {
@@ -797,7 +849,8 @@ function SpotDetails({
           </span>
           {verification && <span className={`verification-badge ${spot.is_verified ? 'verified' : 'unverified'}`}>{verification}</span>}
         </div>
-        <p className="spot-author">Tragač: <strong>{spot.author_name || 'Nepoznato'}</strong></p>
+        <p className="spot-author">{addedByLabel(spot)}</p>
+        {reviewer && <p className="spot-reviewer">{reviewer}</p>}
         <p className="spot-counter">{spot.visit_count} posjeta · {spot.photo_count} slika · {spot.comment_count} komentara</p>
         <div className="spot-stats single-stat">
           <div className="stat-card">
@@ -1479,12 +1532,14 @@ function AdminModal({
   onRefresh,
   createdBy,
   spots,
+  reviewersBySpot,
 }: {
   onClose: () => void;
   onSelectSpot: (spot: Spot) => void;
   onRefresh: () => Promise<void>;
   createdBy: string;
   spots: Spot[];
+  reviewersBySpot: Record<string, string[]>;
 }) {
   const [unapproved, setUnapproved] = useState<Spot[]>([]);
   const [recentVisits, setRecentVisits] = useState<Spot[]>([]);
@@ -1693,7 +1748,14 @@ function AdminModal({
               <div className="admin-spot-list">
                 {unapproved.map((spot) => (
                   <article className="admin-list-item" key={spot.id}>
-                    <button className="admin-spot-name" onClick={() => onSelectSpot(spot)}><strong>{spot.name}</strong><span>{formatCoordinates(spot.lat)}, {formatCoordinates(spot.lon)}</span></button>
+                    <button className="admin-spot-name" onClick={() => onSelectSpot(spot)}>
+                      <strong>{spot.name}</strong>
+                      <span>{formatCoordinates(spot.lat)}, {formatCoordinates(spot.lon)}</span>
+                      <span className="admin-spot-attribution">{addedByLabel(spot)}</span>
+                      {reviewerLabel(spot, reviewersBySpot[String(spot.id)]) && (
+                        <span className="admin-spot-attribution">{reviewerLabel(spot, reviewersBySpot[String(spot.id)])}</span>
+                      )}
+                    </button>
                     <div className="admin-item-actions">
                       <button disabled={busyId === spot.id} onClick={() => void moderateSpot(spot, 'approve')}>Odobri</button>
                       <button className="danger-link" disabled={busyId === spot.id} onClick={() => void moderateSpot(spot, 'delete')}>Obriši</button>
@@ -1709,7 +1771,12 @@ function AdminModal({
               <div className="admin-spot-list">
                 {recentVisits.map((spot) => (
                   <button className="admin-recent-item" key={spot.id} onClick={() => onSelectSpot(spot)}>
-                    <strong>{spot.name}</strong><span>{spot.visit_count} posjeta · {spot.status === 'unexplored' ? 'Neistraženo' : STATUS_META[spot.status]?.label}</span>
+                    <strong>{spot.name}</strong>
+                    <span>{spot.visit_count} posjeta · {spot.status === 'unexplored' ? 'Neistraženo' : STATUS_META[spot.status]?.label}</span>
+                    <span className="admin-spot-attribution">{addedByLabel(spot)}</span>
+                    {reviewerLabel(spot, reviewersBySpot[String(spot.id)]) && (
+                      <span className="admin-spot-attribution">{reviewerLabel(spot, reviewersBySpot[String(spot.id)])}</span>
+                    )}
                   </button>
                 ))}
               </div>
@@ -1801,11 +1868,25 @@ function AdminModal({
   );
 }
 
-type ActivityFilter = 'all' | 'spots' | 'reports' | 'status' | 'posts';
+type ActivityFilter = 'spots' | 'reports' | 'status' | 'leaderboard' | 'posts';
+type ActivityStreamFilter = Exclude<ActivityFilter, 'leaderboard' | 'posts'>;
 type ActivityDisplayItem = { kind: 'entry'; entry: ActivityLogEntry } | { kind: 'batch'; entries: ActivityLogEntry[] };
+type LightboxState = { urls: string[]; index: number };
+
+function isActivityStreamFilter(filter: ActivityFilter): filter is ActivityStreamFilter {
+  return filter === 'spots' || filter === 'reports' || filter === 'status';
+}
 
 function activityPayload(entry: ActivityLogEntry) {
   return entry.action === 'DELETE' ? entry.old_data : entry.new_data;
+}
+
+function activityStatusChanged(entry: ActivityLogEntry) {
+  return JSON.stringify(entry.old_data?.status) !== JSON.stringify(entry.new_data?.status);
+}
+
+function activityVerificationChanged(entry: ActivityLogEntry) {
+  return JSON.stringify(entry.old_data?.is_verified) !== JSON.stringify(entry.new_data?.is_verified);
 }
 
 function activitySpotId(entry: ActivityLogEntry) {
@@ -2054,7 +2135,6 @@ function CommunityPosts({
   );
 }
 
-
 function activityStatusLabel(value: unknown) {
   if (typeof value !== 'string') return 'nepoznat status';
   return STATUS_META[value as SpotStatus]?.label ?? value;
@@ -2126,6 +2206,7 @@ function ActivityPage({
   onRequestLogin,
   spots,
   onOpenSpot,
+  onOpenImages,
   onRefreshSpots,
 }: {
   isHunter: boolean;
@@ -2133,39 +2214,63 @@ function ActivityPage({
   onRequestLogin: () => void;
   spots: Spot[];
   onOpenSpot: (spotId: string) => Promise<string | null>;
+  onOpenImages: (urls: string[], index: number) => void;
   onRefreshSpots: () => Promise<void>;
 }) {
-  const [entries, setEntries] = useState<ActivityLogEntry[]>([]);
-  const [filter, setFilter] = useState<ActivityFilter>('all');
-  const [hasMore, setHasMore] = useState(true);
-  const [loading, setLoading] = useState(false);
+  const [entriesByFilter, setEntriesByFilter] = useState<Record<ActivityStreamFilter, ActivityLogEntry[]>>({
+    spots: [],
+    reports: [],
+    status: [],
+  });
+  const [leaderboard, setLeaderboard] = useState<ExplorerLeaderboardEntry[]>([]);
+  const [leaderboardLoading, setLeaderboardLoading] = useState(false);
+  const [leaderboardError, setLeaderboardError] = useState('');
+  const [leaderboardLoaded, setLeaderboardLoaded] = useState(false);
+  const [filter, setFilter] = useState<ActivityFilter>('reports');
+  const [hasMoreByFilter, setHasMoreByFilter] = useState<Record<ActivityStreamFilter, boolean>>({
+    spots: true,
+    reports: true,
+    status: true,
+  });
+  const [loadingByFilter, setLoadingByFilter] = useState<Record<ActivityStreamFilter, boolean>>({
+    spots: false,
+    reports: false,
+    status: false,
+  });
   const [error, setError] = useState('');
   const [detailsId, setDetailsId] = useState<string | null>(null);
   const [revertTarget, setRevertTarget] = useState<ActivityLogEntry | null>(null);
   const [reverting, setReverting] = useState(false);
-  const offsetRef = useRef(0);
-  const loadingRef = useRef(false);
+  const offsetsRef = useRef<Record<ActivityStreamFilter, number>>({ spots: 0, reports: 0, status: 0 });
+  const loadedFiltersRef = useRef(new Set<ActivityStreamFilter>());
+  const loadingFiltersRef = useRef(new Set<ActivityStreamFilter>());
   const pageSize = 50;
 
-  async function loadPage(reset = false) {
-    if (loadingRef.current) return;
+  async function loadPage(selectedFilter: ActivityStreamFilter, reset = false) {
+    if (loadingFiltersRef.current.has(selectedFilter)) return;
     if (!supabase) {
       setError('Povezivanje sa Supabaseom nije konfigurirano.');
       return;
     }
-    loadingRef.current = true;
-    setLoading(true);
+    loadingFiltersRef.current.add(selectedFilter);
+    setLoadingByFilter((current) => ({ ...current, [selectedFilter]: true }));
     setError('');
     if (reset) {
-      offsetRef.current = 0;
-      setEntries([]);
-      setHasMore(true);
+      offsetsRef.current[selectedFilter] = 0;
+      setEntriesByFilter((current) => ({ ...current, [selectedFilter]: [] }));
+      setHasMoreByFilter((current) => ({ ...current, [selectedFilter]: true }));
     }
-    const from = reset ? 0 : offsetRef.current;
+    const from = reset ? 0 : offsetsRef.current[selectedFilter];
     try {
-      const { data, error: loadError } = await supabase
+      let query = supabase
         .from('activity_log')
         .select('id, created_at, actor_id, actor_name, table_name, record_id, action, old_data, new_data, reverted_at, reverted_by')
+        .eq('table_name', selectedFilter === 'reports' ? 'comments' : 'spots')
+        .eq('action', selectedFilter === 'status' ? 'UPDATE' : 'INSERT');
+      if (selectedFilter === 'reports') {
+        query = query.eq('new_data->>is_visit', 'true');
+      }
+      const { data, error: loadError } = await query
         .order('created_at', { ascending: false })
         .order('id', { ascending: false })
         .range(from, from + pageSize - 1);
@@ -2173,34 +2278,62 @@ function ActivityPage({
         setError(`Aktivnost nije moguće učitati: ${loadError.message}`);
       } else {
         const page = (data ?? []) as ActivityLogEntry[];
-        setEntries((current) => reset ? page : [...current, ...page]);
-        offsetRef.current = from + page.length;
-        setHasMore(page.length === pageSize);
+        const visiblePage = selectedFilter === 'status'
+          ? page.filter((entry) => activityStatusChanged(entry) || activityVerificationChanged(entry))
+          : page;
+        setEntriesByFilter((current) => ({
+          ...current,
+          [selectedFilter]: reset ? visiblePage : [...current[selectedFilter], ...visiblePage],
+        }));
+        offsetsRef.current[selectedFilter] = from + page.length;
+        setHasMoreByFilter((current) => ({ ...current, [selectedFilter]: page.length === pageSize }));
+        loadedFiltersRef.current.add(selectedFilter);
       }
     } catch (loadError) {
       setError(`Aktivnost nije moguće učitati: ${loadError instanceof Error ? loadError.message : 'nepoznata pogreška'}`);
     } finally {
-      loadingRef.current = false;
-      setLoading(false);
+      loadingFiltersRef.current.delete(selectedFilter);
+      setLoadingByFilter((current) => ({ ...current, [selectedFilter]: false }));
+    }
+  }
+
+  async function loadLeaderboard() {
+    if (!supabase) {
+      setLeaderboardError('Povezivanje sa Supabaseom nije konfigurirano.');
+      return;
+    }
+    setLeaderboardLoading(true);
+    setLeaderboardError('');
+    try {
+      const { data, error: loadError } = await supabase.rpc('get_explorer_leaderboard');
+      if (loadError) {
+        setLeaderboardError(`Ljestvicu nije moguće učitati: ${loadError.message}`);
+      } else {
+        setLeaderboard((data ?? []) as ExplorerLeaderboardEntry[]);
+        setLeaderboardLoaded(true);
+      }
+    } catch (loadError) {
+      setLeaderboardError(`Ljestvicu nije moguće učitati: ${loadError instanceof Error ? loadError.message : 'nepoznata pogreška'}`);
+    } finally {
+      setLeaderboardLoading(false);
     }
   }
 
   useEffect(() => {
-    void loadPage(true);
-  }, []);
+    if (filter === 'leaderboard') {
+      if (!leaderboardLoaded) void loadLeaderboard();
+    } else if (isActivityStreamFilter(filter) && !loadedFiltersRef.current.has(filter)) {
+      void loadPage(filter, true);
+    }
+  }, [filter, leaderboardLoaded]);
 
-  const filteredEntries = useMemo(() => entries.filter((entry) => {
-    if (filter === 'spots') return entry.table_name === 'spots' && entry.action === 'INSERT';
-    if (filter === 'reports') return entry.table_name === 'comments';
-    if (filter === 'status') return entry.table_name === 'spots'
-      && entry.action === 'UPDATE'
-      && entry.old_data?.status !== entry.new_data?.status;
-    return true;
-  }), [entries, filter]);
-  const displayItems = useMemo(() => groupActivity(filteredEntries), [filteredEntries]);
+  const entries = isActivityStreamFilter(filter) ? entriesByFilter[filter] : [];
+  const displayItems = useMemo(() => groupActivity(entries), [entries]);
+  const currentUserRank = userId ? leaderboard.findIndex((entry) => entry.user_id === userId) + 1 : 0;
 
   async function confirmRevert() {
-    if (!supabase || !revertTarget || !isHunter) return;
+    if (!supabase || !revertTarget || !isHunter || !isActivityStreamFilter(filter)) return;
+    const selectedFilter = filter;
     setReverting(true);
     setError('');
     try {
@@ -2210,7 +2343,8 @@ function ActivityPage({
         return;
       }
       setRevertTarget(null);
-      await Promise.all([loadPage(true), onRefreshSpots()]);
+      loadedFiltersRef.current.delete(selectedFilter);
+      await Promise.all([loadPage(selectedFilter, true), onRefreshSpots()]);
     } catch (revertError) {
       setError(`Promjenu nije moguće vratiti: ${revertError instanceof Error ? revertError.message : 'nepoznata pogreška'}`);
     } finally {
@@ -2234,6 +2368,8 @@ function ActivityPage({
   function renderEntry(entry: ActivityLogEntry) {
     const actor = activityActor(entry);
     const payload = activityPayload(entry);
+    const reportText = entry.table_name === 'comments' && typeof payload?.body === 'string' ? payload.body.trim() : '';
+    const reportPhotos = entry.table_name === 'comments' ? getPhotoUrls(payload?.photo_urls) : [];
     const oldStatus = entry.old_data?.status;
     const newStatus = entry.new_data?.status;
     let message: ReactNode;
@@ -2245,9 +2381,9 @@ function ActivityPage({
     } else if (entry.table_name === 'spots' && entry.action === 'DELETE') {
       icon = '×';
       message = <><strong>{actor}</strong> je obrisao točku: {renderSpotLink(entry)}</>;
-    } else if (entry.table_name === 'spots' && entry.action === 'UPDATE' && oldStatus !== newStatus) {
+    } else if (entry.table_name === 'spots' && entry.action === 'UPDATE' && (activityStatusChanged(entry) || activityVerificationChanged(entry))) {
       icon = '↔';
-      message = <><strong>{actor}</strong> je promijenio status točke {renderSpotLink(entry)}: {activityStatusLabel(oldStatus)} → {activityStatusLabel(newStatus)}</>;
+      message = <><strong>{actor}</strong> je ažurirao točku {renderSpotLink(entry)}{activityStatusChanged(entry) && <> — status: {activityStatusLabel(oldStatus)} → {activityStatusLabel(newStatus)}</>}{activityVerificationChanged(entry) && <> — verifikacija: {activityValue('is_verified', entry.old_data?.is_verified)} → {activityValue('is_verified', entry.new_data?.is_verified)}</>}</>;
     } else if (entry.table_name === 'spots') {
       icon = '✎';
       message = <><strong>{actor}</strong> je uredio točku: {renderSpotLink(entry)}</>;
@@ -2272,6 +2408,21 @@ function ActivityPage({
         <span className="activity-icon" aria-hidden="true">{icon}</span>
         <div className="activity-entry-body">
           <p className="activity-message">{message}</p>
+          {reportText && <p className="activity-report-text">{reportText.length > 220 ? `${reportText.slice(0, 220).trimEnd()}…` : reportText}</p>}
+          {reportPhotos.length > 0 && (
+            <div className="activity-report-photos">
+              {reportPhotos.slice(0, 3).map((url, index) => (
+                <button
+                  type="button"
+                  key={`${url}-${index}`}
+                  aria-label={`Otvori fotografiju ${index + 1} od ${reportPhotos.length}`}
+                  onClick={() => onOpenImages(reportPhotos, index)}
+                >
+                  <img src={url} alt={`Fotografija izvještaja s lokacije ${activitySpotName(entry, spots)}`} loading="lazy" />
+                </button>
+              ))}
+            </div>
+          )}
           <time>{activityTime(entry.created_at)}</time>
           {entry.reverted_at && <span className="activity-reverted">Vraćeno</span>}
           <div className="activity-actions">
@@ -2306,24 +2457,62 @@ function ActivityPage({
           <div><span className="guide-kicker">JAVNI DNEVNIK</span><h1>Aktivnost</h1></div>
           <p>Promjene na lokacijama i terenski izvještaji.</p>
         </div>
-        <div className="activity-filters" role="group" aria-label="Filtriraj aktivnost">
+        <div className="activity-filters" role="group" aria-label="Prikaz aktivnosti">
           {([
             ['posts', 'Objave'],
-              ['all', 'Sve'],
             ['spots', 'Nove točke'],
             ['reports', 'Izvještaji'],
             ['status', 'Izmjene statusa'],
+            ['leaderboard', 'Ljestvica'],
           ] as const).map(([value, label]) => (
             <button type="button" key={value} className={filter === value ? 'active' : ''} aria-pressed={filter === value} onClick={() => setFilter(value)}>{label}</button>
           ))}
         </div>
         {filter === 'posts' ? (
           <CommunityPosts isHunter={isHunter} userId={userId} onRequestLogin={onRequestLogin} />
-        ) : (
-          <>
+        ) : filter === 'leaderboard' ? (
+          <section className="leaderboard" aria-label="Ljestvica tragača">
+            <p className="leaderboard-description">Poredak prema broju različitih provjerenih lokacija na terenu.</p>
+            {userId && leaderboardLoaded && (
+              <p className="leaderboard-user-rank" aria-live="polite">
+                {currentUserRank ? `Tvoj plasman: #${currentUserRank}` : 'Tvoj plasman: još nije zabilježen'}
+              </p>
+            )}
+            {leaderboardError && <p className="activity-error" role="alert">{leaderboardError}</p>}
+            {leaderboardLoading ? <p className="muted-message">Učitavanje ljestvice…</p> : leaderboard.length === 0 ? (
+              <div className="empty-comments"><span>⌁</span><p>Još nema zabilježenih terenskih izvještaja.</p></div>
+            ) : (
+              <ol className="leaderboard-list">
+                {leaderboard.map((entry, index) => {
+                  const position = index + 1;
+                  return (
+                    <li className={`leaderboard-row${position <= 3 ? ` top-${position}` : ''}${entry.user_id === userId ? ' current-user' : ''}`} key={entry.user_id}>
+                      <span className="leaderboard-position" aria-label={`Pozicija ${position}`}>
+                        {position <= 3 ? ['🥇', '🥈', '🥉'][index] : position}
+                      </span>
+                      <strong className="leaderboard-name">{entry.display_name}</strong>
+                      <span className="leaderboard-locations">
+                        <strong>{entry.unique_locations_count}</strong>
+                        <span>{entry.unique_locations_count === 1 ? 'istražena lokacija' : entry.unique_locations_count % 10 >= 2 && entry.unique_locations_count % 10 <= 4 && (entry.unique_locations_count % 100 < 12 || entry.unique_locations_count % 100 > 14) ? 'istražene lokacije' : 'istraženih lokacija'}</span>
+                      </span>
+                      <span className="leaderboard-badges">
+                        <span className="leaderboard-confirmed">◆ {entry.confirmed_found_count} potvrđenih bouldera</span>
+                        <span className="leaderboard-reports">{entry.total_reports_count} izvještaja</span>
+                      </span>
+                    </li>
+                  );
+                })}
+              </ol>
+            )}
+            {!leaderboardLoading && leaderboardError && (
+              <button type="button" className="activity-load-more" onClick={() => void loadLeaderboard()}>Pokušaj ponovno</button>
+            )}
+          </section>
+        ) : isActivityStreamFilter(filter) ? (
+        <>
         {error && <p className="activity-error" role="alert">{error}</p>}
-        {loading && entries.length === 0 ? <p className="muted-message">Učitavanje aktivnosti…</p> : displayItems.length === 0 ? (
-          <div className="empty-comments"><span>↻</span><p>{entries.length ? 'Nema aktivnosti za odabrani filter.' : 'Još nema zabilježenih promjena.'}</p></div>
+        {loadingByFilter[filter] && entries.length === 0 ? <p className="muted-message">Učitavanje aktivnosti…</p> : displayItems.length === 0 ? (
+          <div className="empty-comments"><span>↻</span><p>Nema aktivnosti za odabrani filter.</p></div>
         ) : (
           <div className="activity-list">
             {displayItems.map((item) => item.kind === 'entry' ? renderEntry(item.entry) : (
@@ -2340,13 +2529,13 @@ function ActivityPage({
             ))}
           </div>
         )}
-        {hasMore && (
-          <button type="button" className="activity-load-more" disabled={loading} onClick={() => void loadPage()}>
-            {loading ? 'Učitavanje…' : 'Učitaj starije'}
+        {hasMoreByFilter[filter] && (
+          <button type="button" className="activity-load-more" disabled={loadingByFilter[filter]} onClick={() => void loadPage(filter)}>
+            {loadingByFilter[filter] ? 'Učitavanje…' : 'Učitaj starije'}
           </button>
         )}
-          </>
-        )}
+        </>
+        ) : null}
       </div>
       {revertTarget && (
         <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !reverting) setRevertTarget(null); }}>
@@ -2579,6 +2768,8 @@ function NavigationIcon({ name }: { name: 'map' | 'guide' | 'activity' | 'hunter
 export default function App() {
   const [tab, setTab] = useState<Tab>('map');
   const [spots, setSpots] = useState<Spot[]>([]);
+  const [reviewersBySpot, setReviewersBySpot] = useState<Record<string, string[]>>({});
+  const [reviewersError, setReviewersError] = useState('');
   const [selectedSpot, setSelectedSpot] = useState<Spot | null>(null);
   const [mapFocusSpot, setMapFocusSpot] = useState<Spot | null>(null);
   const [enabledStatuses, setEnabledStatuses] = useState<Set<SpotStatus>>(() => new Set(Object.keys(STATUS_META) as SpotStatus[]));
@@ -2598,12 +2789,26 @@ export default function App() {
   const [showAdmin, setShowAdmin] = useState(false);
   const [addingSpot, setAddingSpot] = useState(false);
   const [showAdminRequest, setShowAdminRequest] = useState(false);
-  const [lightboxUrl, setLightboxUrl] = useState('');
+  const [lightbox, setLightbox] = useState<LightboxState | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
   const [dof2Enabled, setDof2Enabled] = useState(false);
   const [selectedDguNames, setSelectedDguNames] = useState<string[]>([]);
   const [dguNotice, setDguNotice] = useState('');
   const [dguCopyStatus, setDguCopyStatus] = useState('');
+
+  function openLightbox(urls: string[], index = 0) {
+    if (urls.length > 0) setLightbox({ urls, index });
+  }
+
+  const refreshReviewers = useCallback(async () => {
+    if (!supabase) return;
+    try {
+      setReviewersBySpot(await loadVisitReviewers());
+      setReviewersError('');
+    } catch (error) {
+      setReviewersError(error instanceof Error ? error.message : 'Terenske izvještaje nije moguće učitati.');
+    }
+  }, []);
 
   const refreshSpots = useCallback(async () => {
     if (!supabase) return;
@@ -2615,7 +2820,8 @@ export default function App() {
     setSpots((data ?? []) as Spot[]);
     setLoadError('');
     setSelectedSpot((current) => current ? ((data ?? []).find((spot) => spot.id === current.id) as Spot | undefined) ?? null : null);
-  }, []);
+    await refreshReviewers();
+  }, [refreshReviewers]);
 
   const loadProfile = useCallback(async (userId: string) => {
     if (!supabase) return;
@@ -2673,6 +2879,7 @@ export default function App() {
 
   useEffect(() => {
     let active = true;
+    void refreshReviewers();
     async function initialLoad() {
       if (!supabase) return;
       const { data, error } = await supabase.from('spots_with_stats').select('*').eq('approved', true);
@@ -2683,7 +2890,7 @@ export default function App() {
     }
     void initialLoad();
     return () => { active = false; };
-  }, []);
+  }, [refreshReviewers]);
 
   const authors = useMemo(
     () => [...new Set(spots.map((spot) => spot.author_name).filter((name): name is string => Boolean(name)))].sort((a, b) => a.localeCompare(b, 'hr')),
@@ -2864,6 +3071,7 @@ export default function App() {
             {visibleSpots.map((spot) => {
               const status = STATUS_META[spot.status] ?? STATUS_META.unexplored;
               const verification = verificationLabel(spot);
+              const reviewer = reviewerLabel(spot, reviewersBySpot[String(spot.id)]);
               const provisional = spot.status !== 'unexplored' && !spot.is_verified;
               return (
                 <CircleMarker
@@ -2883,6 +3091,8 @@ export default function App() {
                     <span className="map-tooltip-status" style={{ color: status.color }}>{status.label}</span>
                     {verification && <span className={`map-tooltip-verification ${spot.is_verified ? 'verified' : 'unverified'}`}>{verification}</span>}
                     <span>{spot.name}</span>
+                    <span className="map-tooltip-attribution">{addedByLabel(spot)}</span>
+                    {reviewer && <span className="map-tooltip-attribution">{reviewer}</span>}
                     <span className="map-tooltip-rating">
                       LiDAR: {spot.lidar_rating !== null ? `${spot.lidar_rating} / 5` : 'Nije ocijenjeno'}
                     </span>
@@ -2923,7 +3133,7 @@ export default function App() {
                   <span>DGU listovi (1:2000)</span>
                 </label>
                 <details className="multi-filter">
-                  <summary>Tragači <span>{selectedAuthors.size ? `${selectedAuthors.size} od ${authors.length + 1}` : 'Svi'}</span></summary>
+                  <summary>Autori točaka <span>{selectedAuthors.size ? `${selectedAuthors.size} od ${authors.length + 1}` : 'Svi'}</span></summary>
                   <div className="multi-filter-options">
                     <label className="filter-option">
                       <input type="checkbox" checked={selectedAuthors.has('__admins__')} onChange={() => toggleAuthorFilter('__admins__')} />
@@ -2974,10 +3184,10 @@ export default function App() {
               {dguCopyStatus && <span role="status">{dguCopyStatus}</span>}
             </div>
           )}
-          {(loading || loadError) && <div className={loadError ? 'map-message map-error' : 'map-message'}>{loading ? <><span className="spinner" /> Učitavanje lokacija…</> : <><span>!</span> {loadError}</>}</div>}
+          {(loading || loadError || reviewersError) && <div className={loadError || reviewersError ? 'map-message map-error' : 'map-message'}>{loading ? <><span className="spinner" /> Učitavanje lokacija…</> : <><span>!</span> {loadError || reviewersError}</>}</div>}
           {profileError && <div className="profile-error-toast">{profileError}<button onClick={() => setProfileError('')} aria-label="Zatvori">×</button></div>}
           <div className="map-credit">PODACI O LOKACIJAMA · MEDVEDNICA</div>
-          {selectedSpot && <SpotDetails spot={selectedSpot} profile={profile} onClose={() => setSelectedSpot(null)} onRefresh={refreshSpots} onSpotUpdated={(updated) => setSelectedSpot(updated)} onImageOpen={setLightboxUrl} />}
+          {selectedSpot && <SpotDetails spot={selectedSpot} profile={profile} reviewersBySpot={reviewersBySpot} onClose={() => setSelectedSpot(null)} onRefresh={refreshSpots} onSpotUpdated={(updated) => setSelectedSpot(updated)} onImageOpen={(url) => openLightbox([url])} />}
         </main>
       ) : tab === 'guide' ? <GuidePage /> : (
         <ActivityPage
@@ -2986,6 +3196,7 @@ export default function App() {
           onRequestLogin={() => setShowAuth(true)}
           spots={spots}
           onOpenSpot={openActivitySpot}
+          onOpenImages={openLightbox}
           onRefreshSpots={refreshSpots}
         />
       )}
@@ -3009,11 +3220,34 @@ export default function App() {
         onSaved={refreshSpots}
       />}
       {showAdminRequest && sessionUser && <AdminRequestModal userId={sessionUser.id} onClose={() => setShowAdminRequest(false)} />}
-      {showAdmin && profile?.is_admin && sessionUser && <AdminModal onClose={() => setShowAdmin(false)} onSelectSpot={selectAdminSpot} onRefresh={refreshSpots} createdBy={sessionUser.id} spots={spots} />}
-      {lightboxUrl && (
-        <div className="lightbox-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setLightboxUrl(''); }}>
-          <button className="lightbox-close" onClick={() => setLightboxUrl('')} aria-label="Zatvori sliku">×</button>
-          <img src={lightboxUrl} alt="Uvećana fotografija lokacije" />
+      {showAdmin && profile?.is_admin && sessionUser && <AdminModal onClose={() => setShowAdmin(false)} onSelectSpot={selectAdminSpot} onRefresh={refreshSpots} createdBy={sessionUser.id} spots={spots} reviewersBySpot={reviewersBySpot} />}
+      {lightbox && (
+        <div className="lightbox-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setLightbox(null); }}>
+          <button type="button" className="lightbox-close" onClick={() => setLightbox(null)} aria-label="Zatvori sliku">×</button>
+          {lightbox.urls.length > 1 && (
+            <>
+              <button
+                type="button"
+                className="lightbox-navigation previous"
+                aria-label="Prethodna slika"
+                onClick={() => setLightbox((current) => current && ({
+                  ...current,
+                  index: (current.index - 1 + current.urls.length) % current.urls.length,
+                }))}
+              >‹</button>
+              <button
+                type="button"
+                className="lightbox-navigation next"
+                aria-label="Sljedeća slika"
+                onClick={() => setLightbox((current) => current && ({
+                  ...current,
+                  index: (current.index + 1) % current.urls.length,
+                }))}
+              >›</button>
+              <span className="lightbox-counter" aria-live="polite">{lightbox.index + 1} / {lightbox.urls.length}</span>
+            </>
+          )}
+          <img src={lightbox.urls[lightbox.index]} alt="Uvećana fotografija lokacije" />
         </div>
       )}
     </div>
