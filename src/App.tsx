@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ChangeEvent, CSSProperties, FormEvent, ReactNode } from 'react';
-import imageCompression from 'browser-image-compression';
 import proj4 from 'proj4';
 import {
+  Circle,
   CircleMarker,
+  Marker,
   MapContainer,
   Pane,
   Polygon,
@@ -15,10 +16,13 @@ import {
 import L, { type LatLngTuple, type Map as LeafletMap, type LeafletMouseEvent } from 'leaflet';
 import type { ActivityLogEntry, CommunityPost, ExplorerLeaderboardEntry, Profile, Spot, SpotComment, SpotStatus, VisitStatus } from './types';
 import { supabase } from './lib/supabase';
+import { ReportEditor } from './ReportEditor';
+import { getPhotoUrls, uploadReportPhotos } from './lib/reportPhotos';
 
 type Tab = 'map' | 'guide' | 'activity';
 type BaseMap = 'topo' | 'street' | 'satellite';
 type AuthModalMode = 'login' | 'register' | 'forgot' | 'recovery' | 'recovery-done';
+type UserLocation = { lat: number; lon: number; accuracy: number };
 type ReportPhoto = { file: File; preview: string };
 type DguSheet = { name: string; minX: number; minY: number; maxX: number; maxY: number };
 type ProjectedBounds = { minX: number; minY: number; maxX: number; maxY: number };
@@ -363,6 +367,160 @@ function MapFocusController({ spot, onFocused }: { spot: Spot | null; onFocused:
   return null;
 }
 
+function UserLocationTracker({
+  active,
+  centerRequest,
+  onPosition,
+  onError,
+  onStop,
+}: {
+  active: boolean;
+  centerRequest: number;
+  onPosition: (location: UserLocation) => void;
+  onError: (message: string) => void;
+  onStop: () => void;
+}) {
+  const map = useMap();
+  const latestPosition = useRef<UserLocation | null>(null);
+  const displayedPosition = useRef<UserLocation | null>(null);
+  const [reportedPosition, setReportedPosition] = useState<UserLocation | null>(null);
+  const [mapPosition, setMapPosition] = useState<UserLocation | null>(null);
+
+  useEffect(() => {
+    if (!active) return;
+
+    const hostname = window.location.hostname;
+    const isLocalhost = hostname === 'localhost' || hostname.endsWith('.localhost')
+      || hostname === '127.0.0.1' || hostname === '[::1]';
+    if (!window.isSecureContext && !isLocalhost) {
+      onError('Prikaz lokacije zahtijeva sigurnu HTTPS vezu.');
+      onStop();
+      return;
+    }
+    if (!navigator.geolocation) {
+      onError('Ovaj preglednik ne podržava geolokaciju.');
+      onStop();
+      return;
+    }
+
+    let watchId: number | null = null;
+    let watchGeneration = 0;
+    let fallbackStarted = false;
+    let centeredOnFirstFix = false;
+    let cancelled = false;
+
+    const clearCurrentWatch = () => {
+      if (watchId !== null) {
+        navigator.geolocation.clearWatch(watchId);
+        watchId = null;
+      }
+    };
+
+    const handleError = (error: GeolocationPositionError) => {
+      if (cancelled) return;
+      if (error.code === error.TIMEOUT && !fallbackStarted) {
+        fallbackStarted = true;
+        clearCurrentWatch();
+        startWatch(false);
+        return;
+      }
+
+      clearCurrentWatch();
+      onError(error.code === error.PERMISSION_DENIED
+        ? 'Pristup lokaciji je odbijen. Omogući lokaciju u postavkama preglednika.'
+        : error.code === error.POSITION_UNAVAILABLE
+          ? 'Trenutno nije moguće odrediti GPS lokaciju.'
+          : error.code === error.TIMEOUT
+            ? 'Isteklo je vrijeme čekanja na GPS signal. Pokušaj ponovno.'
+            : 'Lokaciju nije moguće odrediti. Pokušaj ponovno.');
+      onStop();
+    };
+
+    function startWatch(enableHighAccuracy: boolean) {
+      const generation = ++watchGeneration;
+      watchId = navigator.geolocation.watchPosition(
+        (position) => {
+          if (cancelled || generation !== watchGeneration) return;
+          const location = {
+            lat: position.coords.latitude,
+            lon: position.coords.longitude,
+            accuracy: position.coords.accuracy,
+          };
+          latestPosition.current = location;
+          setReportedPosition(location);
+          onPosition(location);
+          if (!centeredOnFirstFix) {
+            map.flyTo([location.lat, location.lon], 16);
+            centeredOnFirstFix = true;
+          }
+        },
+        (error) => {
+          if (cancelled || generation !== watchGeneration) return;
+          handleError(error);
+        },
+        { enableHighAccuracy, timeout: 15000, maximumAge: 10000 },
+      );
+    }
+
+    startWatch(true);
+    return () => {
+      cancelled = true;
+      clearCurrentWatch();
+    };
+  }, [active, map, onError, onPosition, onStop]);
+
+  useEffect(() => {
+    if (!reportedPosition) return;
+    const start = displayedPosition.current ?? reportedPosition;
+    const startedAt = performance.now();
+    let frame = 0;
+    const animate = (now: number) => {
+      const progress = Math.min((now - startedAt) / 350, 1);
+      const eased = progress * (2 - progress);
+      const next = {
+        lat: start.lat + (reportedPosition.lat - start.lat) * eased,
+        lon: start.lon + (reportedPosition.lon - start.lon) * eased,
+        accuracy: start.accuracy + (reportedPosition.accuracy - start.accuracy) * eased,
+      };
+      displayedPosition.current = next;
+      setMapPosition(next);
+      if (progress < 1) frame = requestAnimationFrame(animate);
+    };
+    frame = requestAnimationFrame(animate);
+    return () => cancelAnimationFrame(frame);
+  }, [reportedPosition]);
+
+  useEffect(() => {
+    if (centerRequest === 0 || !latestPosition.current) return;
+    const { lat, lon } = latestPosition.current;
+    map.flyTo([lat, lon], 16);
+  }, [centerRequest, map]);
+
+  const location = mapPosition;
+  return location ? (
+    <Pane name="user-location" style={{ zIndex: 650 }}>
+      <Circle
+        center={[location.lat, location.lon]}
+        radius={location.accuracy}
+        interactive={false}
+        pathOptions={{ color: '#2878e8', weight: 1.5, fillColor: '#438df0', fillOpacity: 0.18 }}
+      />
+      <Marker
+        position={[location.lat, location.lon]}
+        icon={L.divIcon({
+          className: 'user-location-icon',
+          html: '<span></span>',
+          iconSize: [24, 24],
+          iconAnchor: [12, 12],
+        })}
+        interactive={false}
+        keyboard={false}
+        zIndexOffset={1000}
+      />
+    </Pane>
+  ) : null;
+}
+
 function formatCoordinates(value: number) {
   return value.toFixed(5);
 }
@@ -387,18 +545,6 @@ function nearbySpotName(lat: number, lon: number, spots: Spot[]) {
 function parseCoordinate(value: string, min: number, max: number) {
   const coordinate = Number(value.trim());
   return Number.isFinite(coordinate) && coordinate >= min && coordinate <= max ? coordinate : null;
-}
-
-function getPhotoUrls(value: unknown): string[] {
-  if (Array.isArray(value)) return value.filter((url) => typeof url === 'string');
-  if (typeof value !== 'string' || value.trim() === '') return [];
-  try {
-    const parsed: unknown = JSON.parse(value);
-    if (Array.isArray(parsed)) return parsed.filter((url): url is string => typeof url === 'string');
-  } catch {
-    return [value];
-  }
-  return [];
 }
 
 function profileName(profile: SpotComment['profiles']) {
@@ -518,6 +664,7 @@ function SpotDetails({
   photosRef.current = photos;
   const [submitting, setSubmitting] = useState(false);
   const [reportError, setReportError] = useState('');
+  const [editingReportId, setEditingReportId] = useState<SpotComment['id'] | null>(null);
   const [adminError, setAdminError] = useState('');
   const [adminBusy, setAdminBusy] = useState(false);
   const [editStatus, setEditStatus] = useState<SpotStatus>(spot.status);
@@ -618,22 +765,8 @@ function SpotDetails({
     }
     setSubmitting(true);
     setReportError('');
-    const uploadedUrls: string[] = [];
     try {
-      for (const { file } of photos) {
-        const compressed = await imageCompression(file, {
-          maxWidthOrHeight: 1600,
-          maxSizeMB: 0.3,
-          fileType: 'image/webp',
-        });
-        const path = `${profile.id}/${Date.now()}_${crypto.randomUUID()}.webp`;
-        const { error: uploadError } = await supabase.storage
-          .from('spot-photos')
-          .upload(path, compressed, { contentType: 'image/webp', upsert: false });
-        if (uploadError) throw new Error(`Slika se ne može učitati: ${uploadError.message}`);
-        const { data } = supabase.storage.from('spot-photos').getPublicUrl(path);
-        uploadedUrls.push(data.publicUrl);
-      }
+      const uploadedUrls = await uploadReportPhotos(photos.map(({ file }) => file), profile.id);
 
       const { error } = await supabase.from('comments').insert({
         spot_id: spot.id,
@@ -979,6 +1112,9 @@ function SpotDetails({
                     <div className="comment-meta">
                       <strong>{profileName(comment.profiles) || 'Anonimni istraživač'}</strong>
                       {comment.created_at && <time>{new Date(comment.created_at).toLocaleDateString('hr-HR')}</time>}
+                      {comment.user_id === profile?.id && editingReportId !== comment.id && (
+                        <button type="button" className="report-edit-button" onClick={() => setEditingReportId(comment.id)}>Uredi</button>
+                      )}
                     </div>
                     {comment.is_visit && (
                       <span className="visit-report-badge">
@@ -994,6 +1130,19 @@ function SpotDetails({
                           </button>
                         ))}
                       </div>
+                    )}
+                    {profile && editingReportId === comment.id && (
+                      <ReportEditor
+                        key={comment.id}
+                        report={comment}
+                        userId={profile.id}
+                        onCancel={() => setEditingReportId(null)}
+                        onSaved={(updated) => {
+                          setComments((current) => current.map((item) => item.id === updated.id ? updated : item));
+                          setEditingReportId(null);
+                          void onRefresh();
+                        }}
+                      />
                     )}
                   </article>
                 );
@@ -2239,6 +2388,7 @@ function ActivityPage({
   });
   const [error, setError] = useState('');
   const [detailsId, setDetailsId] = useState<string | null>(null);
+  const [editingReportId, setEditingReportId] = useState<string | null>(null);
   const [revertTarget, setRevertTarget] = useState<ActivityLogEntry | null>(null);
   const [reverting, setReverting] = useState(false);
   const offsetsRef = useRef<Record<ActivityStreamFilter, number>>({ spots: 0, reports: 0, status: 0 });
@@ -2332,8 +2482,11 @@ function ActivityPage({
   const currentUserRank = userId ? leaderboard.findIndex((entry) => entry.user_id === userId) + 1 : 0;
 
   async function confirmRevert() {
-    if (!supabase || !revertTarget || !isHunter || !isActivityStreamFilter(filter)) return;
-    const selectedFilter = filter;
+    if (!supabase || !revertTarget || !isHunter) return;
+    const selectedFilter: ActivityStreamFilter = revertTarget.table_name === 'comments'
+      ? 'reports'
+      : revertTarget.action === 'UPDATE' ? 'status' : 'spots';
+    const targetWasLoaded = entriesByFilter[selectedFilter].some((entry) => entry.id === revertTarget.id);
     setReverting(true);
     setError('');
     try {
@@ -2342,9 +2495,19 @@ function ActivityPage({
         setError(`Promjenu nije moguće vratiti: ${revertError.message}`);
         return;
       }
+      setEntriesByFilter((current) => ({
+        ...current,
+        [selectedFilter]: current[selectedFilter].filter((entry) => entry.id !== revertTarget.id),
+      }));
+      if (targetWasLoaded) {
+        offsetsRef.current[selectedFilter] = Math.max(0, offsetsRef.current[selectedFilter] - 1);
+      }
       setRevertTarget(null);
-      loadedFiltersRef.current.delete(selectedFilter);
-      await Promise.all([loadPage(selectedFilter, true), onRefreshSpots()]);
+      try {
+        await onRefreshSpots();
+      } catch (refreshError) {
+        setError(`Karta se ne može osvježiti: ${refreshError instanceof Error ? refreshError.message : 'nepoznata pogreška'}`);
+      }
     } catch (revertError) {
       setError(`Promjenu nije moguće vratiti: ${revertError instanceof Error ? revertError.message : 'nepoznata pogreška'}`);
     } finally {
@@ -2368,6 +2531,24 @@ function ActivityPage({
   function renderEntry(entry: ActivityLogEntry) {
     const actor = activityActor(entry);
     const payload = activityPayload(entry);
+    const reportForEdit: SpotComment | null = entry.table_name === 'comments'
+      && entry.action === 'INSERT'
+      && !entry.reverted_at
+      && typeof payload?.user_id === 'string'
+      && payload.user_id === userId
+      ? {
+        id: entry.record_id,
+        spot_id: typeof payload.spot_id === 'string' || typeof payload.spot_id === 'number' ? payload.spot_id : '',
+        user_id: payload.user_id,
+        body: typeof payload.body === 'string' ? payload.body : null,
+        is_visit: payload.is_visit === true,
+        suggested_status: payload.suggested_status === 'confirmed' || payload.suggested_status === 'promising' || payload.suggested_status === 'nothing'
+          ? payload.suggested_status
+          : null,
+        photo_urls: getPhotoUrls(payload.photo_urls),
+        created_at: typeof payload.created_at === 'string' ? payload.created_at : entry.created_at,
+      }
+      : null;
     const reportText = entry.table_name === 'comments' && typeof payload?.body === 'string' ? payload.body.trim() : '';
     const reportPhotos = entry.table_name === 'comments' ? getPhotoUrls(payload?.photo_urls) : [];
     const oldStatus = entry.old_data?.status;
@@ -2424,8 +2605,10 @@ function ActivityPage({
             </div>
           )}
           <time>{activityTime(entry.created_at)}</time>
-          {entry.reverted_at && <span className="activity-reverted">Vraćeno</span>}
           <div className="activity-actions">
+            {reportForEdit && editingReportId !== entry.id && (
+              <button type="button" className="activity-action" onClick={() => setEditingReportId(entry.id)}>Uredi</button>
+            )}
             {isHunter && (
               <>
                 <button type="button" className="activity-action" onClick={() => setDetailsId(detailsId === entry.id ? null : entry.id)}>
@@ -2435,6 +2618,24 @@ function ActivityPage({
               </>
             )}
           </div>
+          {reportForEdit && editingReportId === entry.id && (
+            <ReportEditor
+              key={entry.id}
+              report={reportForEdit}
+              userId={reportForEdit.user_id ?? ''}
+              onCancel={() => setEditingReportId(null)}
+              onSaved={(updated) => {
+                setEntriesByFilter((current) => ({
+                  ...current,
+                  reports: current.reports.map((item) => item.id === entry.id
+                    ? { ...item, new_data: { ...(item.new_data ?? {}), ...updated } }
+                    : item),
+                }));
+                setEditingReportId(null);
+                void onRefreshSpots();
+              }}
+            />
+          )}
           {isHunter && detailsId === entry.id && (
             <div className="activity-diff">
               {changedFields.length === 0 ? <span>Nema dodatnih detalja.</span> : changedFields.map((field) => (
@@ -2772,6 +2973,10 @@ export default function App() {
   const [reviewersError, setReviewersError] = useState('');
   const [selectedSpot, setSelectedSpot] = useState<Spot | null>(null);
   const [mapFocusSpot, setMapFocusSpot] = useState<Spot | null>(null);
+  const [locationTracking, setLocationTracking] = useState(false);
+  const [locationCenterRequest, setLocationCenterRequest] = useState(0);
+  const [userLocation, setUserLocation] = useState<UserLocation | null>(null);
+  const [locationError, setLocationError] = useState('');
   const [enabledStatuses, setEnabledStatuses] = useState<Set<SpotStatus>>(() => new Set(Object.keys(STATUS_META) as SpotStatus[]));
   const [selectedAuthors, setSelectedAuthors] = useState<Set<string>>(() => new Set());
   const [selectedLidarRatings, setSelectedLidarRatings] = useState<Set<string>>(() => new Set());
@@ -2795,6 +3000,16 @@ export default function App() {
   const [selectedDguNames, setSelectedDguNames] = useState<string[]>([]);
   const [dguNotice, setDguNotice] = useState('');
   const [dguCopyStatus, setDguCopyStatus] = useState('');
+
+  const handleLocationPosition = useCallback((location: UserLocation) => {
+    setUserLocation(location);
+  }, []);
+  const handleLocationError = useCallback((message: string) => {
+    setLocationError(message);
+  }, []);
+  const handleLocationStop = useCallback(() => {
+    setLocationTracking(false);
+  }, []);
 
   function openLightbox(urls: string[], index = 0) {
     if (urls.length > 0) setLightbox({ urls, index });
@@ -3061,6 +3276,13 @@ export default function App() {
             <TileLayer key={baseMap} url={TILE_LAYERS[baseMap].url} attribution={TILE_LAYERS[baseMap].attribution} maxZoom={19} />
             <MapResizer panelOpen={selectedSpot !== null} />
             <MapFocusController spot={mapFocusSpot} onFocused={clearMapFocus} />
+            <UserLocationTracker
+              active={locationTracking}
+              centerRequest={locationCenterRequest}
+              onPosition={handleLocationPosition}
+              onError={handleLocationError}
+              onStop={handleLocationStop}
+            />
             <DguSheetLayer
               enabled={dof2Enabled}
               selectedNames={selectedDguNames}
@@ -3102,6 +3324,37 @@ export default function App() {
               );
             })}
           </MapContainer>
+          <button
+            type="button"
+            className={`map-location-button${locationTracking ? ' active' : ''}`}
+            aria-label={locationTracking ? 'Moja lokacija — ponovno centriraj kartu' : 'Moja lokacija'}
+            aria-pressed={locationTracking}
+            title={locationTracking
+              ? userLocation
+                ? `Ponovno centriraj na moju lokaciju (točnost ±${Math.round(userLocation.accuracy)} m)`
+                : 'Traženje GPS signala…'
+              : 'Prikaži moju lokaciju'}
+            onClick={() => {
+              setLocationError('');
+              if (locationTracking) {
+                setLocationCenterRequest((request) => request + 1);
+              } else {
+                setLocationTracking(true);
+              }
+            }}
+          >
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <circle cx="12" cy="12" r="6.5" />
+              <circle cx="12" cy="12" r="2" />
+              <path d="M12 2v3M12 19v3M2 12h3M19 12h3" />
+            </svg>
+          </button>
+          {locationError && (
+            <div className="location-error-toast" role="alert">
+              <span>{locationError}</span>
+              <button type="button" onClick={() => setLocationError('')} aria-label="Zatvori obavijest">×</button>
+            </div>
+          )}
           {dguNotice && <div className={`dgu-map-notice ${dguNotice.startsWith('DGU listove nije moguće') ? 'error' : ''}`} role="status">{dguNotice}</div>}
           <div className="map-controls">
             <div className="base-switcher" aria-label="Odabir podloge karte">

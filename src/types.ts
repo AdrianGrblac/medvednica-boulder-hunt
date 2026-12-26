@@ -31,6 +31,7 @@ export interface Profile {
 export interface SpotComment {
   id: string | number;
   spot_id: string | number;
+  user_id: string | null;
   body: string | null;
   is_visit: boolean;
   suggested_status: VisitStatus | null;
