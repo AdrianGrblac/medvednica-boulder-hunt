@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { ChangeEvent, FormEvent } from 'react';
 import type { SpotComment, VisitStatus } from './types';
 import { supabase } from './lib/supabase';
-import { getPhotoUrls, uploadReportPhotos } from './lib/reportPhotos';
+import { getErrorMessage, getPhotoUrls, uploadReportPhotos } from './lib/reportPhotos';
 
 type ReportPhoto = { file: File; preview: string };
 
@@ -92,8 +92,9 @@ export function ReportEditor({
       photos.forEach(({ preview }) => URL.revokeObjectURL(preview));
       setPhotos([]);
       onSaved({ ...report, ...values });
-    } catch (saveError) {
-      setErrorMessage(saveError instanceof Error ? saveError.message : 'Došlo je do pogreške pri spremanju izvještaja.');
+    } catch (error) {
+      console.error('Greška pri spremanju izvještaja:', error);
+      setErrorMessage(`Izvještaj nije moguće spremiti: ${getErrorMessage(error)}`);
     } finally {
       setSaving(false);
     }

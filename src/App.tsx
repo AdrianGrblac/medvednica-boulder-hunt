@@ -17,7 +17,7 @@ import L, { type LatLngTuple, type Map as LeafletMap, type LeafletMouseEvent } f
 import type { ActivityLogEntry, CommunityPost, ExplorerLeaderboardEntry, Profile, Spot, SpotComment, SpotStatus, VisitStatus } from './types';
 import { supabase } from './lib/supabase';
 import { ReportEditor } from './ReportEditor';
-import { getPhotoUrls, uploadReportPhotos } from './lib/reportPhotos';
+import { getErrorMessage, getPhotoUrls, uploadReportPhotos } from './lib/reportPhotos';
 
 type Tab = 'map' | 'guide' | 'activity';
 type BaseMap = 'topo' | 'street' | 'satellite';
@@ -77,6 +77,12 @@ const TILE_LAYERS: Record<BaseMap, { name: string; url: string; attribution: str
 };
 
 const EPSG_3765 = '+proj=tmerc +lat_0=0 +lon_0=16.5 +k=0.9999 +x_0=500000 +y_0=0 +ellps=GRS80 +towgs84=0,0,0,0,0,0,0 +units=m +no_defs';
+const USER_LOCATION_ICON = L.divIcon({
+  className: 'user-location-icon',
+  html: '<span></span>',
+  iconSize: [24, 24],
+  iconAnchor: [12, 12],
+});
 
 let dof2DataCache: DguSheet[] | null = null;
 let dof2FetchPromise: Promise<DguSheet[]> | null = null;
@@ -233,6 +239,19 @@ function DguSheetLayer({
     };
   }, [enabled, error, loading, sheets, viewport, zoom]);
 
+  const projectedVisibleSheets = useMemo(() => visibleSheets.map((sheet) => ({
+    sheet,
+    corners: [
+      [sheet.minX, sheet.minY],
+      [sheet.maxX, sheet.minY],
+      [sheet.maxX, sheet.maxY],
+      [sheet.minX, sheet.maxY],
+    ].map(([x, y]) => {
+      const [lon, lat] = proj4(EPSG_3765, 'EPSG:4326', [x, y]);
+      return [lat, lon] as LatLngTuple;
+    }),
+  })), [visibleSheets]);
+
   useEffect(() => {
     if (!enabled) {
       onNotice('');
@@ -294,7 +313,7 @@ function DguSheetLayer({
   return enabled && zoom >= 11 && !loading && !error ? (
     <>
       <Pane name="dof2-list-pane" style={{ zIndex: 350 }}>
-        {visibleSheets.map((sheet) => {
+        {projectedVisibleSheets.map(({ sheet, corners }) => {
           const selected = selectedNames.includes(sheet.name);
           const hovered = hoveredSheetName === sheet.name;
           const pathOptions = {
@@ -303,15 +322,6 @@ function DguSheetLayer({
             fillColor: selected ? '#e5a84f' : '#8ea98b',
             fillOpacity: selected ? 0.3 : hovered ? 0.17 : 0.09,
           };
-          const corners: LatLngTuple[] = [
-            [sheet.minX, sheet.minY],
-            [sheet.maxX, sheet.minY],
-            [sheet.maxX, sheet.maxY],
-            [sheet.minX, sheet.maxY],
-          ].map(([x, y]) => {
-            const [lon, lat] = proj4(EPSG_3765, 'EPSG:4326', [x, y]);
-            return [lat, lon];
-          });
           return (
             <Polygon
               key={sheet.name}
@@ -507,12 +517,7 @@ function UserLocationTracker({
       />
       <Marker
         position={[location.lat, location.lon]}
-        icon={L.divIcon({
-          className: 'user-location-icon',
-          html: '<span></span>',
-          iconSize: [24, 24],
-          iconAnchor: [12, 12],
-        })}
+        icon={USER_LOCATION_ICON}
         interactive={false}
         keyboard={false}
         zIndexOffset={1000}
@@ -784,7 +789,8 @@ function SpotDetails({
       setPhotos([]);
       await Promise.all([loadComments(), onRefresh()]);
     } catch (error) {
-      setReportError(error instanceof Error ? error.message : 'Došlo je do pogreške pri slanju izvještaja.');
+      console.error('Greška pri slanju izvještaja:', error);
+      setReportError(`Izvještaj nije moguće poslati: ${getErrorMessage(error)}`);
     } finally {
       setSubmitting(false);
     }
@@ -1456,20 +1462,36 @@ function AddSpotModal({
     }
     setLocating(true);
     setError('');
-    navigator.geolocation.getCurrentPosition(
-      (position) => {
-        setLatitude(String(position.coords.latitude));
-        setLongitude(String(position.coords.longitude));
-        setAccuracy(position.coords.accuracy);
-        setConfirmNearby(false);
-        setLocating(false);
-      },
-      (locationError) => {
-        setError(`Lokaciju nije moguće dohvatiti: ${locationError.message}`);
-        setLocating(false);
-      },
-      { enableHighAccuracy: true },
-    );
+    let fallbackStarted = false;
+    const handleError = (locationError: GeolocationPositionError) => {
+      if (locationError.code === locationError.TIMEOUT && !fallbackStarted) {
+        fallbackStarted = true;
+        getLocation(false);
+        return;
+      }
+      setError(locationError.code === locationError.PERMISSION_DENIED
+        ? 'Pristup lokaciji je odbijen. Omogući lokaciju u postavkama preglednika.'
+        : locationError.code === locationError.POSITION_UNAVAILABLE
+          ? 'Trenutno nije moguće odrediti GPS lokaciju.'
+          : locationError.code === locationError.TIMEOUT
+            ? 'Isteklo je vrijeme čekanja na GPS signal. Pokušaj ponovno.'
+            : 'Lokaciju nije moguće odrediti. Pokušaj ponovno.');
+      setLocating(false);
+    };
+    function getLocation(enableHighAccuracy: boolean) {
+      navigator.geolocation.getCurrentPosition(
+        (position) => {
+          setLatitude(String(position.coords.latitude));
+          setLongitude(String(position.coords.longitude));
+          setAccuracy(position.coords.accuracy);
+          setConfirmNearby(false);
+          setLocating(false);
+        },
+        handleError,
+        { enableHighAccuracy, timeout: 15000, maximumAge: 10000 },
+      );
+    }
+    getLocation(true);
   }
 
   async function submit(event: FormEvent<HTMLFormElement>) {
@@ -2389,6 +2411,7 @@ function ActivityPage({
   const [error, setError] = useState('');
   const [detailsId, setDetailsId] = useState<string | null>(null);
   const [editingReportId, setEditingReportId] = useState<string | null>(null);
+  const [currentReportIds, setCurrentReportIds] = useState<Set<string>>(() => new Set());
   const [revertTarget, setRevertTarget] = useState<ActivityLogEntry | null>(null);
   const [reverting, setReverting] = useState(false);
   const offsetsRef = useRef<Record<ActivityStreamFilter, number>>({ spots: 0, reports: 0, status: 0 });
@@ -2409,6 +2432,7 @@ function ActivityPage({
       offsetsRef.current[selectedFilter] = 0;
       setEntriesByFilter((current) => ({ ...current, [selectedFilter]: [] }));
       setHasMoreByFilter((current) => ({ ...current, [selectedFilter]: true }));
+      if (selectedFilter === 'reports') setCurrentReportIds(new Set());
     }
     const from = reset ? 0 : offsetsRef.current[selectedFilter];
     try {
@@ -2427,7 +2451,33 @@ function ActivityPage({
       if (loadError) {
         setError(`Aktivnost nije moguće učitati: ${loadError.message}`);
       } else {
-        const page = (data ?? []) as ActivityLogEntry[];
+        let page = (data ?? []) as ActivityLogEntry[];
+        if (selectedFilter === 'reports' && page.length > 0) {
+          const recordIds = [...new Set(page.map((entry) => entry.record_id))];
+          const { data: reports, error: reportsError } = await supabase
+            .from('comments')
+            .select('id, body, photo_urls, suggested_status, is_visit')
+            .in('id', recordIds);
+          if (reportsError) {
+            setError(`Aktualne izvještaje nije moguće učitati: ${reportsError.message}`);
+            return;
+          }
+          const reportsById = new Map((reports ?? []).map((report) => [String(report.id), report]));
+          page = page.map((entry) => {
+            const report = reportsById.get(entry.record_id);
+            return report
+              ? { ...entry, new_data: { ...(entry.new_data ?? {}), ...report } }
+              : entry;
+          });
+          setCurrentReportIds((current) => {
+            const next = new Set(reset ? [] : current);
+            recordIds.forEach((recordId) => {
+              if (reportsById.has(recordId)) next.add(recordId);
+              else next.delete(recordId);
+            });
+            return next;
+          });
+        }
         const visiblePage = selectedFilter === 'status'
           ? page.filter((entry) => activityStatusChanged(entry) || activityVerificationChanged(entry))
           : page;
@@ -2534,6 +2584,7 @@ function ActivityPage({
     const reportForEdit: SpotComment | null = entry.table_name === 'comments'
       && entry.action === 'INSERT'
       && !entry.reverted_at
+      && currentReportIds.has(entry.record_id)
       && typeof payload?.user_id === 'string'
       && payload.user_id === userId
       ? {
@@ -2742,7 +2793,7 @@ function ActivityPage({
         <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !reverting) setRevertTarget(null); }}>
           <section className="dialog-card activity-confirm-dialog" role="dialog" aria-modal="true" aria-labelledby="activity-revert-title">
             <h2 id="activity-revert-title">Vrati ovu promjenu?</h2>
-            <p className="dialog-description">Ova radnja će pokušati vratiti prethodno stanje zapisa. U dnevniku će ostati zabilježeno tko je izvršio povrat.</p>
+            <p className="dialog-description">Ova radnja će vratiti prethodno stanje zapisa i trajno ukloniti ovu stavku iz dnevnika aktivnosti.</p>
             <div className="activity-confirm-actions">
               <button type="button" className="button button-secondary" disabled={reverting} onClick={() => setRevertTarget(null)}>Odustani</button>
               <button type="button" className="button button-primary" disabled={reverting} onClick={() => void confirmRevert()}>{reverting ? 'Vraćanje…' : 'Vrati promjenu'}</button>
