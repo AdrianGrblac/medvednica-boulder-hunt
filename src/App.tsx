@@ -28,6 +28,7 @@ type DguSheet = { name: string; minX: number; minY: number; maxX: number; maxY: 
 type ProjectedBounds = { minX: number; minY: number; maxX: number; maxY: number };
 type ImportPoint = {
   name: string;
+  lidar_rating: number | null;
   lat: number;
   lon: number;
   elevation: number | null;
@@ -35,6 +36,19 @@ type ImportPoint = {
   included: boolean;
   nearbySpotName: string | null;
 };
+function parseNameAndLidarRating(rawName: string, fallbackName: string) {
+  const match = rawName.trim().match(/^([1-5])\s*;\s*(.*)$/);
+  if (match) {
+    return {
+      lidar_rating: Number(match[1]),
+      name: match[2].trim() || fallbackName,
+    };
+  }
+  return {
+    lidar_rating: null,
+    name: rawName.trim() || fallbackName,
+  };
+}
 type AdminRequest = {
   id: string | number;
   user_id: string;
@@ -1804,8 +1818,9 @@ function AdminModal({
           const elevationText = childText('ele');
           const elevation = elevationText ? Number(elevationText) : null;
           if (elevationText && !Number.isFinite(elevation)) throw new Error(`Neispravna visina GPX točke ${index + 1}.`);
+          const parsedName = parseNameAndLidarRating(childText('name'), `Uvezena točka ${index + 1}`);
           return {
-            name: childText('name') || `Uvezena točka ${index + 1}`,
+            ...parsedName,
             lat: latValue,
             lon: lonValue,
             elevation,
@@ -1817,11 +1832,13 @@ function AdminModal({
         rawPoints = fileText.split(/\r?\n/).flatMap((line, index) => {
           const trimmed = line.trim();
           if (!trimmed) return [];
+          const semicolonCount = (trimmed.match(/;/g) || []).length;
+          const tabCount = (trimmed.match(/\t/g) || []).length;
           const separator = trimmed.includes(',')
             ? ','
-            : trimmed.includes(';')
+            : semicolonCount >= 3
               ? ';'
-              : trimmed.includes('\t')
+              : tabCount >= 3
                 ? '\t'
                 : ' ';
           const columns = separator === ' ' ? trimmed.split(/\s+/) : trimmed.split(separator);
@@ -1833,7 +1850,7 @@ function AdminModal({
             const yValue = coordinateColumns.at(-2)?.trim() || 'nedostaje';
             throw new Error(`Neispravne koordinate u retku ${index + 1} (X: „${xValue}”, Y: „${yValue}”).`);
           }
-          const name = columns.slice(0, -3).join(separator).trim() || `Točka ${index + 1}`;
+          const parsedName = parseNameAndLidarRating(columns.slice(0, -3).join(separator), `Točka ${index + 1}`);
           const [x, y, z] = values;
           if (x < 250000 || x > 750000 || y < 4700000 || y > 5160000) {
             throw new Error(`Koordinate X/Y u retku ${index + 1} izvan su očekivanog raspona za EPSG:3765 (X: ${x}, Y: ${y}). Vjerojatno nedostaje Global Shift.`);
@@ -1842,7 +1859,7 @@ function AdminModal({
           if (!Number.isFinite(lat) || !Number.isFinite(lon) || lat < -90 || lat > 90 || lon < -180 || lon > 180) {
             throw new Error(`Koordinate u retku ${index + 1} nisu valjane.`);
           }
-          return [{ name, lat, lon, elevation: z, description: null }];
+          return [{ ...parsedName, lat, lon, elevation: z, description: null }];
         });
         if (rawPoints.length === 0) throw new Error('Datoteka ne sadrži točke formata Name, X, Y, Z.');
       } else {
@@ -1865,6 +1882,7 @@ function AdminModal({
     setImportError('');
     const records = selectedPoints.map((point) => ({
       name: point.name,
+      lidar_rating: point.lidar_rating,
       lat: point.lat,
       lon: point.lon,
       elevation: point.elevation,
@@ -2018,11 +2036,11 @@ function AdminModal({
               </div>
               <div className="import-table-wrap">
                 <table className="import-table">
-                  <thead><tr><th>Uvoz</th><th>Naziv</th><th>Lat</th><th>Lon</th><th>Visina</th><th>Opis / upozorenje</th></tr></thead>
+                  <thead><tr><th>Uvoz</th><th>Naziv</th><th>LiDAR</th><th>Lat</th><th>Lon</th><th>Visina</th><th>Opis / upozorenje</th></tr></thead>
                   <tbody>{importPoints.map((point, index) => (
                     <tr key={`${point.name}-${index}`} className={point.nearbySpotName ? 'import-row-nearby' : undefined}>
                       <td><input type="checkbox" disabled={importing} checked={point.included} aria-label={`Uključi ${point.name}`} onChange={(event) => setImportPoints((current) => current.map((item, itemIndex) => itemIndex === index ? { ...item, included: event.target.checked } : item))} /></td>
-                      <td>{point.name}</td><td>{point.lat.toFixed(5)}</td><td>{point.lon.toFixed(5)}</td><td>{point.elevation ?? '—'}</td>
+                      <td>{point.name}</td><td>{point.lidar_rating === null ? '—' : `${point.lidar_rating} / 5`}</td><td>{point.lat.toFixed(5)}</td><td>{point.lon.toFixed(5)}</td><td>{point.elevation ?? '—'}</td>
                       <td>{point.nearbySpotName ? `Unutar 15 m od „${point.nearbySpotName}”` : point.description || importDescription.trim() || '—'}</td>
                     </tr>
                   ))}</tbody>
@@ -2958,7 +2976,7 @@ function GuidePage() {
                     <ul>
                       <li>U samom prozoru <em>Point list picking</em> ne možeš tipkati nazive, ali možeš u <em>DB Tree</em> (lijevo): raširi popis označenih točaka, klikni na pojedinu oznaku (<code>Point #0</code>, <code>Point #1</code>...) i pritisni <kbd>F2</kbd> za preimenovanje.</li>
                       <li>Klik na oznaku u stablu ističe tu točku u 3D prikazu pa uvijek znaš koju stijenu imenuješ.</li>
-                      <li><strong>Savjet:</strong> Stavi kratku ocjenu ili opis na početak naziva (npr. <code>1_4m_prevjes</code>, <code>2_visoka_ploca</code>, <code>3_mali_kamen</code>) — ti nazivi će se izravno prenijeti na kartu.</li>
+                      <li><strong>Savjet:</strong> Na početak naziva stavi ocjenu i kratki opis u formatu <code>ocjena; kratki opis</code> (npr. <code>4; 4m prevjes</code>, <code>2; visoka ploča</code>). Pri uvozu se to automatski pretvara u LiDAR ocjenu i naziv točke.</li>
                       <li><strong>Nastavak drugi dan:</strong> Ako ne stigneš pregledati cijeli list odjednom, spremi projekt u CloudCompareov <code>.bin</code> format (čuva oznake i njihova imena, dok ih <code>.laz</code> ne pamti).</li>
                     </ul>
                   </li>

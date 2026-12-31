@@ -38,7 +38,7 @@ button { color: inherit; }
 .nav-tab { padding: 0 5px; background: none; border: 0; border-bottom: 2px solid transparent; color: #777e78; cursor: pointer; font-size: 13px; font-weight: 600; transition: color .18s, border-color .18s; }
 .nav-tab:hover, .nav-tab.active { color: #283e2e; }
 .nav-tab.active { border-bottom-color: #547a5d; }
-.nav-icon { flex: 0 0 auto; width: 17px; height: 17px; margin-right: 7px; vertical-align: -4px; }
+.nav-icon { flex-shrink: 0; width: 22px; height: 22px; min-width: 22px; min-height: 22px; margin-right: 7px; vertical-align: -4px; }
 .topbar-note { font: 9px var(--mono); color: #78837a; letter-spacing: .11em; }
 .live-dot { display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: #70a278; margin: 0 7px 1px 0; }
 .map-view { position: relative; height: calc(100dvh - 66px); min-height: 434px; overflow: hidden; background: #e5e6db; }
@@ -276,16 +276,26 @@ button { color: inherit; }
 .guide-farewell { margin: 34px 0 0; color: #405c43; text-align: center; font: 700 22px var(--heading); }
 
 @media (max-width: 760px) {
-  .topbar { height: 59px; padding: 0 16px; }
+  .topbar {
+    display: grid; grid-template-columns: minmax(0, 1fr) auto; grid-template-rows: 40px 42px;
+    height: 90px; padding: 3px 16px 4px; gap: 0 10px;
+  }
+  .brand { min-width: 0; grid-column: 1; grid-row: 1; }
   .brand { gap: 8px; }
   .brand-mark { width: 38px; height: 38px; }
   .brand-name { font-size: 10px; }
   .brand-name > span { font-size: 8px; }
-  .main-nav { gap: 13px; }
-  .nav-tab { font-size: 11px; }
-  .nav-icon { margin-right: 4px; font-size: 15px; }
+  .main-nav {
+    grid-column: 1 / -1; grid-row: 2; width: 100%; height: 42px; margin: 0;
+    justify-content: space-around; gap: 0;
+  }
+  .nav-tab {
+    display: inline-flex; flex: 1; align-items: center; justify-content: center;
+    min-width: 44px; min-height: 40px; padding: 6px 10px; font-size: 11px;
+  }
+  .nav-icon { margin-right: 4px; }
   .topbar-note { display: none; }
-  .map-view, .guide-page, .activity-page { height: calc(100dvh - 59px); }
+  .map-view, .guide-page, .activity-page { height: calc(100dvh - 90px); }
   .activity-content { padding: 24px 16px 38px; }
   .activity-heading { align-items: flex-start; flex-direction: column; gap: 5px; }
   .map-controls { top: 13px; right: 12px; width: min(220px, calc(100vw - 24px)); gap: 7px; }
@@ -325,8 +335,6 @@ button { color: inherit; }
 
 @media (max-width: 430px) {
   .brand-name > span { display: none; }
-  .main-nav { gap: 8px; }
-  .nav-tab { padding: 0 2px; }
   .filter-option { font-size: 9px; }
   .dgu-layer-toggle { font-size: 9px; }
   .map-message { top: auto; bottom: 47px; font-size: 10px; }
@@ -496,8 +504,8 @@ button { color: inherit; }
 }
 
 @media (max-width: 760px) {
-  .topbar { gap: 10px; }
-  .main-nav { margin-left: auto; }
+  .topbar { column-gap: 10px; }
+  .account-area { grid-column: 2; grid-row: 1; }
   .account-area { min-width: 0; gap: 5px; }
   .account-name { max-width: 94px; font-size: 9px; }
   .account-role { padding: 3px 4px; font-size: 7px; }
@@ -509,13 +517,12 @@ button { color: inherit; }
   .admin-dialog { padding: 19px; }
 }
 @media (max-width: 430px) {
-  .topbar { padding: 0 10px; gap: 5px; }
+  .topbar { padding-right: 10px; padding-left: 10px; column-gap: 5px; }
   .brand { gap: 5px; }
-  .brand-name { font-size: 8px; }
+  .brand-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 8px; }
   .brand-mark { width: 32px; height: 32px; }
-  .main-nav { gap: 5px; }
   .nav-tab { font-size: 9px; }
-  .nav-icon { width: 13px; height: 13px; margin-right: 3px; }
+  .nav-icon { margin-right: 0; }
   .nav-label { display: none; }
   .account-name { max-width: 63px; }
   .activity-content { padding: 19px 12px 30px; }
