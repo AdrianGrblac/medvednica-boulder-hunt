@@ -2881,7 +2881,6 @@ function GuidePage() {
               </li>
             ))}
           </ol>
-          <p className="safety-note"><span>!</span> Istražuj odgovorno: poštuj privatni posjed, lokalne propise i prirodu.</p>
         </section>
 
         <section className="guide-section guide-hunter-section" id="lovci" aria-labelledby="guide-hunters-title">
@@ -2954,9 +2953,9 @@ function GuidePage() {
                   </li>
                 </ul>
 
-                <h4>Podjela lista na manje komade (za sistematski pregled)</h4>
+                <h4>Podjela lista na manje komade (opcionalno, za sistematski pregled)</h4>
                 <ul>
-                  <li>Budući da je jedan list velik (1200 × 800 m) i lako je propustiti dio šume ili se izgubiti, podijeli očišćeni oblak u mrežu manjih kvadrata.</li>
+                  <li>Ako želiš sistematski pregledati cijeli list, podijeli očišćeni oblak u mrežu manjih kvadrata. Jedan list je velik (1200 × 800 m), pa je ovako lakše pratiti koji su dijelovi već pregledani.</li>
                   <li>Označi oblak i otvori <strong>Tools → Segmentation → Cross Section</strong>.</li>
                   <li>Podesi širinu i duljinu okvira (npr. <code>200 × 200 m</code> ili <code>300 × 200 m</code>).</li>
                   <li>Klikni <strong>Export multiple slices</strong> (ikona višestrukog rezanja), označi samo osi <strong>X</strong> i <strong>Y</strong> (Z ostavi isključen) i potvrdi.</li>
@@ -2972,13 +2971,12 @@ function GuidePage() {
               <div className="guide-step-content">
                 <ol>
                   <li>Pokreni alat <strong>Point list picking</strong> i klikom označavaj zanimljive stijene.</li>
-                  <li><strong>Mjerenje visine bouldera:</strong> U <em>Point list picking</em> označi jednu točku na vrhu bouldera i jednu pri dnu. U popisu očitaj njihove Z koordinate; visina bouldera u metrima je razlika između njih (<code>|Z vrh − Z dno|</code>).</li>
+                  <li><strong>Mjerenje visine bouldera:</strong> U <em>Point list picking</em> označi jednu točku na vrhu bouldera i jednu pri dnu. U popisu očitaj njihove Z koordinate; visina bouldera u metrima je razlika između njih.</li>
                   <li><strong>Dodavanje vlastitih imena (i bilješki) prije izvoza:</strong>
                     <ul>
-                      <li>U samom prozoru <em>Point list picking</em> ne možeš tipkati nazive, ali možeš u <em>DB Tree</em> (lijevo): raširi popis označenih točaka, klikni na pojedinu oznaku (<code>Point #0</code>, <code>Point #1</code>...) i pritisni <kbd>F2</kbd> za preimenovanje.</li>
+                      <li>U samom prozoru <em>Point list picking</em> ne možeš tipkati nazive, ali u <em>DB Tree</em> (lijevo) možeš raširiti popis označenih točaka i dvaput kliknuti na naziv pojedine točke (<code>Point #0</code>, <code>Point #1</code>...) za preimenovanje.</li>
                       <li>Klik na oznaku u stablu ističe tu točku u 3D prikazu pa uvijek znaš koju stijenu imenuješ.</li>
                       <li><strong>Savjet:</strong> Na početak naziva stavi ocjenu i kratki opis u formatu <code>ocjena; kratki opis</code> (npr. <code>4; 4m prevjes</code>, <code>2; visoka ploča</code>). Pri uvozu se to automatski pretvara u LiDAR ocjenu i naziv točke.</li>
-                      <li><strong>Nastavak drugi dan:</strong> Ako ne stigneš pregledati cijeli list odjednom, spremi projekt u CloudCompareov <code>.bin</code> format (čuva oznake i njihova imena, dok ih <code>.laz</code> ne pamti).</li>
                     </ul>
                   </li>
                   <li>Kad završiš, u prozoru <em>Point list picking</em> obavezno označi <strong>Show global coordinates</strong> i izvezi točke kao <code>Name, X, Y, Z</code> u <code>.txt</code> datoteku.</li>
