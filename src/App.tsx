@@ -2972,6 +2972,7 @@ function GuidePage() {
               <div className="guide-step-content">
                 <ol>
                   <li>Pokreni alat <strong>Point list picking</strong> i klikom označavaj zanimljive stijene.</li>
+                  <li><strong>Mjerenje visine bouldera:</strong> U <em>Point list picking</em> označi jednu točku na vrhu bouldera i jednu pri dnu. U popisu očitaj njihove Z koordinate; visina bouldera u metrima je razlika između njih (<code>|Z vrh − Z dno|</code>).</li>
                   <li><strong>Dodavanje vlastitih imena (i bilješki) prije izvoza:</strong>
                     <ul>
                       <li>U samom prozoru <em>Point list picking</em> ne možeš tipkati nazive, ali možeš u <em>DB Tree</em> (lijevo): raširi popis označenih točaka, klikni na pojedinu oznaku (<code>Point #0</code>, <code>Point #1</code>...) i pritisni <kbd>F2</kbd> za preimenovanje.</li>
